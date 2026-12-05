@@ -638,6 +638,144 @@ pub fn execute_zip_export(
     })
 }
 
+/// Builds an in-memory `.zip` archive strictly conforming to share-server rules:
+/// - No bundled local mods (`.jar`/`.zip`)
+/// - No worlds (`Saves/`)
+/// - All secret/PII scanner findings resolved (with copy-only redaction applied)
+pub fn build_share_server_zip_bytes(
+    instance_dir: &Path,
+    review: &ExportReview,
+    icon_src: Option<&Path>,
+    resolutions: &HashMap<String, FindingResolution>,
+) -> Result<Vec<u8>> {
+    if !review.manifest.bundled_local_mods.is_empty() {
+        return Err(HyxiumError::InvalidModpack(
+            "Share server does not allow bundled local mods. Remove local mods or use Export .zip instead."
+                .to_owned(),
+        ));
+    }
+    if review
+        .planned_entries
+        .iter()
+        .any(|e| e.kind == PlannedEntryKind::WorldFile)
+    {
+        return Err(HyxiumError::InvalidModpack(
+            "Share server does not allow worlds/Saves. Uncheck worlds or use Export .zip instead."
+                .to_owned(),
+        ));
+    }
+
+    let mut unresolved = 0usize;
+    let mut excluded_rel_paths = HashSet::new();
+    for finding in &review.findings {
+        match resolutions
+            .get(&finding.id)
+            .copied()
+            .unwrap_or(FindingResolution::Unresolved)
+        {
+            FindingResolution::Unresolved => unresolved += 1,
+            FindingResolution::ExcludeFile => {
+                excluded_rel_paths.insert(finding.rel_path.clone());
+            }
+            FindingResolution::RedactInPack | FindingResolution::ConfirmedSafe => {}
+        }
+    }
+    if unresolved > 0 {
+        return Err(HyxiumError::UnresolvedSecretFindings(unresolved));
+    }
+
+    let mut findings_by_file: HashMap<&str, Vec<SecretFinding>> = HashMap::new();
+    for f in &review.findings {
+        findings_by_file
+            .entry(f.rel_path.as_str())
+            .or_default()
+            .push(f.clone());
+    }
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let manifest_json =
+            serde_json::to_vec_pretty(&review.manifest).map_err(|source| HyxiumError::Json {
+                context: "Serializing modpack.json for share upload".to_owned(),
+                source,
+            })?;
+        writer
+            .start_file(MODPACK_MANIFEST_FILE, options)
+            .map_err(|err| HyxiumError::InvalidModpack(format!("Zip write error: {err}")))?;
+        writer
+            .write_all(&manifest_json)
+            .map_err(|source| HyxiumError::Io {
+                context: "Writing modpack.json to share archive".to_owned(),
+                source,
+            })?;
+
+        for entry in &review.planned_entries {
+            match entry.kind {
+                PlannedEntryKind::Manifest
+                | PlannedEntryKind::BundledLocalMod
+                | PlannedEntryKind::WorldFile => continue,
+                PlannedEntryKind::Icon => {
+                    if let Some(src) = icon_src {
+                        let bytes = fs::read(src).map_err(|source| HyxiumError::Io {
+                            context: format!("Reading pack icon {}", redact_home_path(src)),
+                            source,
+                        })?;
+                        writer.start_file(&entry.zip_path, options).map_err(|err| {
+                            HyxiumError::InvalidModpack(format!("Zip write error: {err}"))
+                        })?;
+                        writer.write_all(&bytes).map_err(|source| HyxiumError::Io {
+                            context: "Writing icon to share archive".to_owned(),
+                            source,
+                        })?;
+                    }
+                }
+                PlannedEntryKind::ConfigOverride => {
+                    let Some(ref rel) = entry.source_rel_path else {
+                        continue;
+                    };
+                    if excluded_rel_paths.contains(rel) {
+                        continue;
+                    }
+                    // Share server rejects Saves/ even for per-world mod configs under Saves/.
+                    if rel.to_ascii_lowercase().starts_with("saves/") {
+                        continue;
+                    }
+                    let abs = safe_join_under(instance_dir, rel)?;
+                    let original_text =
+                        fs::read_to_string(&abs).map_err(|source| HyxiumError::Io {
+                            context: format!("Reading {}", redact_home_path(&abs)),
+                            source,
+                        })?;
+                    let final_text = if let Some(file_findings) = findings_by_file.get(rel.as_str())
+                    {
+                        apply_redactions_to_copy(&original_text, file_findings, resolutions)
+                    } else {
+                        original_text
+                    };
+                    writer.start_file(&entry.zip_path, options).map_err(|err| {
+                        HyxiumError::InvalidModpack(format!("Zip write error: {err}"))
+                    })?;
+                    writer
+                        .write_all(final_text.as_bytes())
+                        .map_err(|source| HyxiumError::Io {
+                            context: format!("Writing {} to share archive", entry.zip_path),
+                            source,
+                        })?;
+                }
+            }
+        }
+
+        writer
+            .finish()
+            .map_err(|err| HyxiumError::InvalidModpack(format!("Finalizing share zip: {err}")))?;
+    }
+
+    Ok(cursor.into_inner())
+}
+
 fn collect_allowlisted_configs(
     instance_dir: &Path,
     dir: &Path,

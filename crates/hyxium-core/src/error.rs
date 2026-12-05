@@ -135,4 +135,15 @@ pub enum HyxiumError {
 
     #[error("Instance '{0}' was not imported from a modpack, so no baseline exists for diffing.")]
     ModpackOriginMissing(String),
+
+    #[error("Invalid share code: {0}")]
+    InvalidShareCode(String),
+
+    #[error(
+        "Cannot reach share server ({0}). Local instances, mods, and .zip packs still work offline."
+    )]
+    ShareServerOffline(String),
+
+    #[error("Share server error: {0}")]
+    ShareServerApi(String),
 }

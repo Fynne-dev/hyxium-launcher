@@ -13,11 +13,12 @@ use hyxium_core::{
     ExportScanCandidates, FindingResolution, HyxiumError, InstanceManager, InstanceMeta,
     InstanceModsReport, KeyringSecretStore, LinkStatus, ManualDownloadItem, ManualMatchResult,
     ModpackOrigin, ModpackPreview, ModpackUpdateDiff, NativePlatform, PlatformOps, RecoveryReport,
-    WorldInfo, apply_modpack_update, curseforge_key_source, execute_zip_export,
-    import_manual_file_for_item, import_modpack_zip, prepare_export_review, preview_modpack_update,
-    preview_modpack_zip, redact_home_path, remove_user_curseforge_api_key,
-    resolve_curseforge_api_key, save_user_curseforge_api_key, scan_folder_for_manual_matches,
-    scan_instance_for_export,
+    ShareClient, SharedPackInfo, WorldInfo, apply_modpack_update, build_share_server_zip_bytes,
+    curseforge_key_source, execute_zip_export, import_manual_file_for_item,
+    import_modpack_zip_with_share_code, normalize_share_code, prepare_export_review,
+    preview_modpack_update, preview_modpack_zip, redact_home_path, remove_user_curseforge_api_key,
+    resolve_curseforge_api_key, save_pack_owner_key, save_user_curseforge_api_key,
+    scan_folder_for_manual_matches, scan_instance_for_export,
 };
 use secrecy::SecretString;
 use tokio::sync::mpsc;
@@ -146,12 +147,24 @@ pub enum WorkerCommand {
         resolutions: HashMap<String, FindingResolution>,
         output_zip: PathBuf,
     },
+    UploadShareCode {
+        instance_id: String,
+        review: Box<ExportReview>,
+        icon_src: Option<PathBuf>,
+        resolutions: HashMap<String, FindingResolution>,
+        keep: bool,
+        is_public: bool,
+    },
+    FetchShareCodePreview {
+        code: String,
+    },
     PreviewModpackZip {
         zip_path: PathBuf,
     },
     ImportModpackZip {
         zip_path: PathBuf,
         new_instance_name: String,
+        share_code: Option<String>,
     },
     PreviewModpackUpdate {
         instance_id: String,
@@ -231,7 +244,11 @@ pub enum WorkerEvent {
     ExportCandidatesLoaded(ExportScanCandidates),
     ExportReviewReady(Box<ExportReview>),
     ExportCompleted,
-    ModpackPreviewReady(Box<ModpackPreview>),
+    ShareCodeCreated(Box<SharedPackInfo>),
+    ModpackPreviewReady {
+        preview: Box<ModpackPreview>,
+        share_code: Option<String>,
+    },
     ModpackImported,
     ModpackUpdateDiffReady(Box<ModpackUpdateDiff>),
     ModpackUpdated,
@@ -1428,6 +1445,122 @@ impl WorkerState {
                 }
                 Self::emit(tx, ctx, WorkerEvent::Idle);
             }
+            WorkerCommand::UploadShareCode {
+                instance_id,
+                review,
+                icon_src,
+                resolutions,
+                keep,
+                is_public,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Uploading config-only pack to share server...".to_owned(),
+                        progress: Some(0.55),
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                let share_url = self.settings.share_server_url.clone();
+                match build_share_server_zip_bytes(
+                    &inst_dir,
+                    &review,
+                    icon_src.as_deref(),
+                    &resolutions,
+                ) {
+                    Ok(zip_bytes) => match ShareClient::new(&share_url) {
+                        Ok(client) => match client.upload_pack(zip_bytes, keep, is_public).await {
+                            Ok(created) => {
+                                if let Err(err) = save_pack_owner_key(
+                                    &KeyringSecretStore,
+                                    &created.pack.code,
+                                    created.owner_key,
+                                ) {
+                                    warn!("Could not store owner key in keyring: {}", err);
+                                }
+                                Self::emit(
+                                    tx,
+                                    ctx,
+                                    WorkerEvent::InfoBanner(format!(
+                                        "Created share code '{}' (owner key saved in OS credential store).",
+                                        created.pack.code
+                                    )),
+                                );
+                                Self::emit(
+                                    tx,
+                                    ctx,
+                                    WorkerEvent::ShareCodeCreated(Box::new(created.pack)),
+                                );
+                            }
+                            Err(err) => {
+                                Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                            }
+                        },
+                        Err(err) => {
+                            Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                        }
+                    },
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::FetchShareCodePreview { code } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: format!("Fetching modpack for share code '{code}'..."),
+                        progress: None,
+                    },
+                );
+                let share_url = self.settings.share_server_url.clone();
+                match normalize_share_code(&code) {
+                    Ok(norm_code) => match ShareClient::new(&share_url) {
+                        Ok(client) => {
+                            let dest = self
+                                .app_data_dir
+                                .join("tmp")
+                                .join(format!("share-{norm_code}.zip"));
+                            match client.download_pack_zip(&norm_code, &dest).await {
+                                Ok(zip_path) => {
+                                    let has_key = curseforge_key_source(&KeyringSecretStore)
+                                        .map(|s| s.has_key())
+                                        .unwrap_or(false);
+                                    match preview_modpack_zip(&zip_path, has_key) {
+                                        Ok(preview) => {
+                                            Self::emit(
+                                                tx,
+                                                ctx,
+                                                WorkerEvent::ModpackPreviewReady {
+                                                    preview: Box::new(preview),
+                                                    share_code: Some(norm_code),
+                                                },
+                                            );
+                                        }
+                                        Err(err) => {
+                                            Self::emit(
+                                                tx,
+                                                ctx,
+                                                WorkerEvent::ErrorBanner(err.to_string()),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                        }
+                    },
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
             WorkerCommand::PreviewModpackZip { zip_path } => {
                 Self::emit(
                     tx,
@@ -1442,7 +1575,14 @@ impl WorkerState {
                     .unwrap_or(false);
                 match preview_modpack_zip(&zip_path, has_key) {
                     Ok(preview) => {
-                        Self::emit(tx, ctx, WorkerEvent::ModpackPreviewReady(Box::new(preview)));
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::ModpackPreviewReady {
+                                preview: Box::new(preview),
+                                share_code: None,
+                            },
+                        );
                     }
                     Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
                 }
@@ -1451,6 +1591,7 @@ impl WorkerState {
             WorkerCommand::ImportModpackZip {
                 zip_path,
                 new_instance_name,
+                share_code,
             } => {
                 Self::emit(
                     tx,
@@ -1464,12 +1605,13 @@ impl WorkerState {
                 );
                 let mgr = self.manager_or_fallback();
                 let cf_client = self.build_curseforge_client().ok();
-                match import_modpack_zip(
+                match import_modpack_zip_with_share_code(
                     &mgr,
                     &zip_path,
                     &new_instance_name,
                     cf_client.as_ref(),
                     Some(cancel_flag),
+                    share_code.as_deref(),
                 )
                 .await
                 {

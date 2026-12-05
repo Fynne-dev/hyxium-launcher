@@ -176,6 +176,32 @@ pub fn curseforge_key_source(store: &dyn SecretStore) -> Result<ApiKeySource> {
     Ok(source)
 }
 
+fn pack_owner_key_account(share_code: &str) -> String {
+    format!("pack_owner:{}", share_code.trim().to_ascii_uppercase())
+}
+
+/// Saves a shared modpack's secret owner key in the OS credential store (`keyring`).
+pub fn save_pack_owner_key(
+    store: &dyn SecretStore,
+    share_code: &str,
+    owner_key: SecretString,
+) -> Result<()> {
+    store.set_secret(&pack_owner_key_account(share_code), &owner_key)
+}
+
+/// Retrieves a shared modpack's secret owner key from the OS credential store, if owned by this user.
+pub fn get_pack_owner_key(
+    store: &dyn SecretStore,
+    share_code: &str,
+) -> Result<Option<SecretString>> {
+    store.get_secret(&pack_owner_key_account(share_code))
+}
+
+/// Removes a shared modpack's secret owner key from the OS credential store.
+pub fn remove_pack_owner_key(store: &dyn SecretStore, share_code: &str) -> Result<()> {
+    store.delete_secret(&pack_owner_key_account(share_code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

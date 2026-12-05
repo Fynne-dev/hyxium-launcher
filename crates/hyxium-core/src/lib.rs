@@ -12,6 +12,7 @@ pub mod modpacks;
 pub mod mods;
 pub mod platform;
 pub mod secrets;
+pub mod share;
 pub mod worlds;
 
 pub use config::{APP_DATA_FOLDER_NAME, AppSettings, default_app_data_dir};
@@ -35,9 +36,13 @@ pub use logging::{redact_home_in_str, redact_home_path};
 pub use modpacks::export::{
     ExportCandidateConfig, ExportCandidateMod, ExportCandidateWorld, ExportPlanRequest,
     ExportReview, ExportScanCandidates, ExportSummary, PlannedEntryKind, PlannedZipEntry,
-    execute_zip_export, prepare_export_review, scan_instance_for_export,
+    build_share_server_zip_bytes, execute_zip_export, prepare_export_review,
+    scan_instance_for_export,
 };
-pub use modpacks::import::{ImportReport, ModpackPreview, import_modpack_zip, preview_modpack_zip};
+pub use modpacks::import::{
+    ImportReport, ModpackPreview, import_modpack_zip, import_modpack_zip_with_share_code,
+    preview_modpack_zip,
+};
 pub use modpacks::scanner::{
     FindingKind, FindingResolution, SecretFinding, apply_redactions_to_copy, scan_text_content,
 };
@@ -53,6 +58,8 @@ pub use mods::{
 pub use platform::{NativePlatform, PlatformOps};
 pub use secrets::{
     ApiKeySource, KeyringSecretStore, MemorySecretStore, SecretStore, curseforge_key_source,
-    remove_user_curseforge_api_key, resolve_curseforge_api_key, save_user_curseforge_api_key,
+    get_pack_owner_key, remove_pack_owner_key, remove_user_curseforge_api_key,
+    resolve_curseforge_api_key, save_pack_owner_key, save_user_curseforge_api_key,
 };
+pub use share::{CreatedSharePack, ShareClient, SharedPackInfo, normalize_share_code};
 pub use worlds::WorldInfo;

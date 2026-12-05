@@ -9,7 +9,8 @@ use egui::{
 use hyxium_core::{
     ApiKeySource, AppSettings, AvailableModUpdate, CURSEFORGE_CONSOLE_URL, InstanceMeta,
     InstanceModsReport, LinkKind, LinkStatus, ManualDownloadItem, ModpackOrigin, ModpackPreview,
-    ModpackUpdateDiff, RecoveryReport, WorldInfo, default_downloads_dir, redact_home_path,
+    ModpackUpdateDiff, RecoveryReport, SharedPackInfo, WorldInfo, default_downloads_dir,
+    redact_home_path,
 };
 use secrecy::SecretString;
 
@@ -19,8 +20,8 @@ use crate::curseforge_ui::{
 };
 use crate::icon::crystal_color_image;
 use crate::modpacks_ui::{
-    ExportWizardAction, ExportWizardState, ModpacksUiAction, render_export_wizard_window,
-    render_modpacks_section,
+    ExportMode, ExportWizardAction, ExportWizardState, ModpacksUiAction,
+    render_export_wizard_window, render_modpacks_section,
 };
 use crate::mods_ui::{ModsUiAction, render_mods_panel};
 use crate::theme::{
@@ -91,6 +92,9 @@ enum ModalDialog {
         instance_name: String,
         game_version: Option<String>,
     },
+    ShareCodeCreated {
+        pack: Box<SharedPackInfo>,
+    },
 }
 
 struct InstanceSettingsDraft {
@@ -146,8 +150,10 @@ pub struct HyxiumApp {
     cf_requested_icons: HashSet<u64>,
     manual_download: Option<ManualDownloadState>,
 
-    // Phase 4 Modpacks state
+    // Phase 4 & 5 Modpacks & Share Code state
     export_wizard: Option<ExportWizardState>,
+    share_code_input: String,
+    import_share_code: Option<String>,
     import_preview: Option<ModpackPreview>,
     import_instance_name: String,
     update_diff: Option<ModpackUpdateDiff>,
@@ -228,6 +234,8 @@ impl HyxiumApp {
             cf_requested_icons: HashSet::new(),
             manual_download: None,
             export_wizard: None,
+            share_code_input: String::new(),
+            import_share_code: None,
             import_preview: None,
             import_instance_name: String::new(),
             update_diff: None,
@@ -392,14 +400,24 @@ impl HyxiumApp {
                 WorkerEvent::ExportCompleted => {
                     self.export_wizard = None;
                 }
-                WorkerEvent::ModpackPreviewReady(preview) => {
+                WorkerEvent::ShareCodeCreated(pack) => {
+                    self.export_wizard = None;
+                    self.modal = Some(ModalDialog::ShareCodeCreated { pack });
+                }
+                WorkerEvent::ModpackPreviewReady {
+                    preview,
+                    share_code,
+                } => {
                     self.import_instance_name = preview.manifest.name.clone();
                     self.import_preview = Some(*preview);
+                    self.import_share_code = share_code;
                     self.section = NavSection::Modpacks;
                 }
                 WorkerEvent::ModpackImported => {
                     self.import_preview = None;
+                    self.import_share_code = None;
                     self.import_instance_name.clear();
+                    self.share_code_input.clear();
                 }
                 WorkerEvent::ModpackUpdateDiffReady(diff) => {
                     self.update_diff = Some(*diff);
@@ -835,12 +853,18 @@ impl HyxiumApp {
             &self.modpack_origins,
             self.settings.active_instance_id.as_deref(),
             hytale_running,
+            &mut self.share_code_input,
+            self.import_share_code.as_deref(),
             self.import_preview.as_ref(),
             &mut self.import_instance_name,
             self.update_diff.as_ref(),
             is_busy,
         ) {
             match action {
+                ModpacksUiAction::FetchShareCode(code) => {
+                    self.worker
+                        .send(WorkerCommand::FetchShareCodePreview { code });
+                }
                 ModpacksUiAction::PickZipToImport(zip_path) => {
                     self.worker
                         .send(WorkerCommand::PreviewModpackZip { zip_path });
@@ -848,14 +872,17 @@ impl HyxiumApp {
                 ModpacksUiAction::ConfirmImport {
                     zip_path,
                     new_instance_name,
+                    share_code,
                 } => {
                     self.worker.send(WorkerCommand::ImportModpackZip {
                         zip_path,
                         new_instance_name,
+                        share_code,
                     });
                 }
                 ModpacksUiAction::CancelImportPreview => {
                     self.import_preview = None;
+                    self.import_share_code = None;
                     self.import_instance_name.clear();
                 }
                 ModpacksUiAction::PickUpdateZip {
@@ -904,6 +931,18 @@ impl HyxiumApp {
                             icon_src: wizard.icon_path.clone(),
                             resolutions: wizard.resolutions.clone(),
                             output_zip,
+                        });
+                    }
+                }
+                ExportWizardAction::UploadShareCode { keep } => {
+                    if let Some(review) = wizard.review.clone() {
+                        self.worker.send(WorkerCommand::UploadShareCode {
+                            instance_id: wizard.instance_id.clone(),
+                            review: Box::new(review),
+                            icon_src: wizard.icon_path.clone(),
+                            resolutions: wizard.resolutions.clone(),
+                            keep,
+                            is_public: false,
                         });
                     }
                 }
@@ -2804,6 +2843,7 @@ impl HyxiumApp {
                                 .fill(ACCENT_CRYSTAL);
                                 if ui.add(btn).clicked() {
                                     self.export_wizard = Some(ExportWizardState::new(
+                                        ExportMode::LocalZip,
                                         instance_id.clone(),
                                         instance_name.clone(),
                                         game_version.clone(),
@@ -2817,26 +2857,45 @@ impl HyxiumApp {
 
                         ui.add_space(8.0);
 
-                        // 2. Share Code (Phase 5)
+                        // 2. Share Code (live!)
                         Frame::new()
                             .fill(BG_CARD)
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .stroke(Stroke::new(1.0, ACCENT_PLAY))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
+                            .inner_margin(Margin::same(12))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
-                                    RichText::new("2. Share Code (Phase 5)")
+                                    RichText::new("2. Create 8-Character Share Code")
                                         .strong()
-                                        .color(TEXT_MUTED),
+                                        .color(Color32::WHITE),
                                 );
                                 ui.label(
                                     RichText::new(
-                                        "Upload config-only manifest to your share server and get an 8-character share code.",
+                                        "Uploads modpack.json, optional icon, and scanned text configs to your share server (no .jar files or worlds). Expires in 7 days unless 'Keep' is checked.",
                                     )
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(TEXT_MUTED),
                                 );
+                                ui.add_space(6.0);
+                                let btn = Button::new(
+                                    RichText::new("Create Share Code...")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_PLAY);
+                                if ui.add(btn).clicked() {
+                                    self.export_wizard = Some(ExportWizardState::new(
+                                        ExportMode::ShareCode,
+                                        instance_id.clone(),
+                                        instance_name.clone(),
+                                        game_version.clone(),
+                                    ));
+                                    self.worker.send(WorkerCommand::ScanExportCandidates {
+                                        instance_id: instance_id.clone(),
+                                    });
+                                    keep_open = false;
+                                }
                             });
 
                         ui.add_space(8.0);
@@ -2865,6 +2924,75 @@ impl HyxiumApp {
 
                         ui.add_space(12.0);
                         if ui.button("Close").clicked() {
+                            keep_open = false;
+                        }
+                    });
+            }
+            ModalDialog::ShareCodeCreated { pack } => {
+                egui::Window::new("Share Code Ready!")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(400.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Shared '{}' v{} successfully.",
+                                pack.name, pack.version
+                            ))
+                            .color(Color32::WHITE),
+                        );
+                        ui.add_space(10.0);
+
+                        Frame::new()
+                            .fill(BG_CARD_ACTIVE)
+                            .stroke(Stroke::new(1.5, ACCENT_PLAY))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&pack.code)
+                                            .monospace()
+                                            .size(26.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let copy_btn = Button::new(
+                                            RichText::new("Copy Code")
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT_CRYSTAL);
+                                        if ui.add(copy_btn).clicked() {
+                                            ui.ctx().copy_text(pack.code.clone());
+                                            self.set_info_banner(format!(
+                                                "Copied share code '{}' to clipboard.",
+                                                pack.code
+                                            ));
+                                        }
+                                    });
+                                });
+                            });
+
+                        ui.add_space(8.0);
+                        let expiry_note = if pack.expires_at.is_some() {
+                            "Expires automatically in 7 days."
+                        } else {
+                            "Kept permanently on the share server."
+                        };
+                        ui.label(RichText::new(expiry_note).size(12.0).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(
+                                "Your secret owner key was saved securely in your OS credential store (only you can update or delete this pack).",
+                            )
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(12.0);
+                        if ui.button("Done").clicked() {
                             keep_open = false;
                         }
                     });

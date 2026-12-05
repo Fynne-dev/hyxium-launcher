@@ -14,6 +14,13 @@ use crate::theme::{
     BORDER_SUBTLE, TEXT_MUTED,
 };
 
+/// Destination mode for the Modpack Export wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportMode {
+    LocalZip,
+    ShareCode,
+}
+
 /// Step of the modpack export wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportStep {
@@ -21,8 +28,10 @@ pub enum ExportStep {
     ReviewAndScan,
 }
 
-/// Interactive state for the `.zip` Modpack Export wizard window.
+/// Interactive state for the `.zip` Modpack Export / Share Code wizard window.
 pub struct ExportWizardState {
+    pub mode: ExportMode,
+    pub keep_forever: bool,
     pub instance_id: String,
     pub instance_name: String,
     pub candidates: Option<ExportScanCandidates>,
@@ -51,8 +60,15 @@ pub struct ExportWizardState {
 }
 
 impl ExportWizardState {
-    pub fn new(instance_id: String, instance_name: String, game_version: Option<String>) -> Self {
+    pub fn new(
+        mode: ExportMode,
+        instance_id: String,
+        instance_name: String,
+        game_version: Option<String>,
+    ) -> Self {
         Self {
+            mode,
+            keep_forever: false,
             instance_id,
             name: instance_name.clone(),
             instance_name,
@@ -102,6 +118,12 @@ impl ExportWizardState {
 
         self.selected_configs.clear();
         for c in &cand.configs {
+            // Share server never accepts files under Saves/.
+            if self.mode == ExportMode::ShareCode
+                && c.rel_path.to_ascii_lowercase().starts_with("saves/")
+            {
+                continue;
+            }
             self.selected_configs.insert(c.rel_path.clone());
         }
 
@@ -130,17 +152,30 @@ impl ExportWizardState {
         selected_cf_mods.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut selected_local_mods = Vec::new();
-        for (fname, &(inc, req)) in &self.selected_local_mods {
-            if inc {
-                selected_local_mods.push((fname.clone(), req));
+        if self.mode == ExportMode::LocalZip {
+            for (fname, &(inc, req)) in &self.selected_local_mods {
+                if inc {
+                    selected_local_mods.push((fname.clone(), req));
+                }
             }
+            selected_local_mods.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        selected_local_mods.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut selected_configs: Vec<String> = self.selected_configs.iter().cloned().collect();
+        let mut selected_configs: Vec<String> = self
+            .selected_configs
+            .iter()
+            .filter(|rel| {
+                self.mode == ExportMode::LocalZip || !rel.to_ascii_lowercase().starts_with("saves/")
+            })
+            .cloned()
+            .collect();
         selected_configs.sort();
 
-        let mut selected_worlds: Vec<String> = self.selected_worlds.iter().cloned().collect();
+        let mut selected_worlds: Vec<String> = if self.mode == ExportMode::LocalZip {
+            self.selected_worlds.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
         selected_worlds.sort();
 
         ExportPlanRequest {
@@ -191,10 +226,11 @@ impl ExportWizardState {
 pub enum ExportWizardAction {
     PrepareReview(Box<ExportPlanRequest>),
     ExecuteExport { output_zip: PathBuf },
+    UploadShareCode { keep: bool },
     Close,
 }
 
-/// Renders the multi-step Export `.zip` Modpack wizard window.
+/// Renders the multi-step Export `.zip` Modpack / Create Share Code wizard window.
 pub fn render_export_wizard_window(
     ctx: &egui::Context,
     state: &mut ExportWizardState,
@@ -202,7 +238,12 @@ pub fn render_export_wizard_window(
 ) -> Option<ExportWizardAction> {
     let mut action = None;
 
-    egui::Window::new(format!("Export .zip Modpack — {}", state.instance_name))
+    let window_title = match state.mode {
+        ExportMode::LocalZip => format!("Export .zip Modpack — {}", state.instance_name),
+        ExportMode::ShareCode => format!("Create Share Code — {}", state.instance_name),
+    };
+
+    egui::Window::new(window_title)
         .collapsible(false)
         .resizable(true)
         .default_width(720.0)
@@ -334,6 +375,20 @@ pub fn render_export_wizard_window(
                                             .desired_rows(2)
                                             .desired_width(ui.available_width()),
                                     );
+                                    if state.mode == ExportMode::ShareCode {
+                                        ui.add_space(6.0);
+                                        ui.checkbox(
+                                            &mut state.keep_forever,
+                                            "Keep share code permanently (unchecked = expires after 7 days)",
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "Share server accepts only modpack.json, optional icon, and allowlisted text configs (no .jar binaries or worlds).",
+                                            )
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    }
                                 });
 
                             ui.add_space(10.0);
@@ -394,7 +449,7 @@ pub fn render_export_wizard_window(
                             ui.add_space(10.0);
 
                             // Local Mods (permission-gated bundling in .zip only)
-                            if !local_mods.is_empty() {
+                            if state.mode == ExportMode::LocalZip && !local_mods.is_empty() {
                                 Frame::new()
                                     .fill(BG_CARD)
                                     .stroke(Stroke::new(1.0, ACCENT_WARNING))
@@ -497,57 +552,61 @@ pub fn render_export_wizard_window(
 
                             ui.add_space(10.0);
 
-                            // Worlds (OFF by default, with player-data warning)
-                            Frame::new()
-                                .fill(BG_CARD)
-                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::same(12))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Worlds ({}) — off by default",
-                                            cand.worlds.len()
-                                        ))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                    );
-                                    ui.label(
-                                        RichText::new(
-                                            "Warning: Worlds can contain personal player data (usernames, signs, chat, coordinates, or passwords). Auth/token files are always excluded.",
-                                        )
-                                        .size(11.5)
-                                        .color(ACCENT_WARNING),
-                                    );
-                                    for w in &cand.worlds {
-                                        let mut checked =
-                                            state.selected_worlds.contains(&w.folder_name);
-                                        if ui
-                                            .checkbox(
-                                                &mut checked,
-                                                format!(
-                                                    "{} ({} files, {})",
-                                                    w.folder_name,
-                                                    w.file_count,
-                                                    format_bytes(w.total_bytes)
-                                                ),
+                            // Worlds (OFF by default, with player-data warning; Local .zip export only)
+                            if state.mode == ExportMode::LocalZip {
+                                Frame::new()
+                                    .fill(BG_CARD)
+                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Worlds ({}) — off by default",
+                                                cand.worlds.len()
+                                            ))
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "Warning: Worlds can contain personal player data (usernames, signs, chat, coordinates, or passwords). Auth/token files are always excluded.",
                                             )
-                                            .changed()
-                                        {
-                                            if checked {
-                                                state.selected_worlds.insert(w.folder_name.clone());
-                                            } else {
-                                                state.selected_worlds.remove(&w.folder_name);
+                                            .size(11.5)
+                                            .color(ACCENT_WARNING),
+                                        );
+                                        for w in &cand.worlds {
+                                            let mut checked =
+                                                state.selected_worlds.contains(&w.folder_name);
+                                            if ui
+                                                .checkbox(
+                                                    &mut checked,
+                                                    format!(
+                                                        "{} ({} files, {})",
+                                                        w.folder_name,
+                                                        w.file_count,
+                                                        format_bytes(w.total_bytes)
+                                                    ),
+                                                )
+                                                .changed()
+                                            {
+                                                if checked {
+                                                    state
+                                                        .selected_worlds
+                                                        .insert(w.folder_name.clone());
+                                                } else {
+                                                    state.selected_worlds.remove(&w.folder_name);
+                                                }
                                             }
                                         }
-                                    }
-                                });
+                                    });
+                            }
                         });
 
                     ui.add_space(10.0);
-                    let any_local_selected =
-                        state.selected_local_mods.values().any(|(inc, _)| *inc);
+                    let any_local_selected = state.mode == ExportMode::LocalZip
+                        && state.selected_local_mods.values().any(|(inc, _)| *inc);
                     let perm_ok = !any_local_selected || state.local_mods_permission_confirmed;
                     let can_review = !is_busy
                         && !state.name.trim().is_empty()
@@ -804,27 +863,44 @@ pub fn render_export_wizard_window(
                         if ui.button("← Back").clicked() {
                             state.step = ExportStep::Configure;
                         }
-                        let export_btn = Button::new(
-                            RichText::new("Export .zip Modpack...")
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(ACCENT_PLAY);
                         let can_export = !is_busy && unresolved == 0;
-                        if ui.add_enabled(can_export, export_btn).clicked() {
-                            let default_file = format!(
-                                "{}-{}.zip",
-                                sanitize_filename_for_dialog(&state.name),
-                                sanitize_filename_for_dialog(&state.version)
-                            );
-                            if let Some(dest) = rfd::FileDialog::new()
-                                .set_file_name(&default_file)
-                                .add_filter("Hyxium Modpack (.zip)", &["zip"])
-                                .save_file()
-                            {
-                                action = Some(ExportWizardAction::ExecuteExport {
-                                    output_zip: dest,
-                                });
+                        match state.mode {
+                            ExportMode::LocalZip => {
+                                let export_btn = Button::new(
+                                    RichText::new("Export .zip Modpack...")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_PLAY);
+                                if ui.add_enabled(can_export, export_btn).clicked() {
+                                    let default_file = format!(
+                                        "{}-{}.zip",
+                                        sanitize_filename_for_dialog(&state.name),
+                                        sanitize_filename_for_dialog(&state.version)
+                                    );
+                                    if let Some(dest) = rfd::FileDialog::new()
+                                        .set_file_name(&default_file)
+                                        .add_filter("Hyxium Modpack (.zip)", &["zip"])
+                                        .save_file()
+                                    {
+                                        action = Some(ExportWizardAction::ExecuteExport {
+                                            output_zip: dest,
+                                        });
+                                    }
+                                }
+                            }
+                            ExportMode::ShareCode => {
+                                let upload_btn = Button::new(
+                                    RichText::new("Upload & Get Share Code")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_PLAY);
+                                if ui.add_enabled(can_export, upload_btn).clicked() {
+                                    action = Some(ExportWizardAction::UploadShareCode {
+                                        keep: state.keep_forever,
+                                    });
+                                }
                             }
                         }
                         if ui.button("Cancel").clicked() {
@@ -833,7 +909,7 @@ pub fn render_export_wizard_window(
                         if unresolved > 0 {
                             ui.label(
                                 RichText::new(format!(
-                                    "Resolve {unresolved} finding(s) above to enable export."
+                                    "Resolve {unresolved} finding(s) above to continue."
                                 ))
                                 .size(11.5)
                                 .color(ACCENT_DANGER),
@@ -850,10 +926,12 @@ pub fn render_export_wizard_window(
 /// Actions emitted by the Modpacks navigation section.
 #[derive(Debug)]
 pub enum ModpacksUiAction {
+    FetchShareCode(String),
     PickZipToImport(PathBuf),
     ConfirmImport {
         zip_path: PathBuf,
         new_instance_name: String,
+        share_code: Option<String>,
     },
     CancelImportPreview,
     PickUpdateZip {
@@ -867,7 +945,7 @@ pub enum ModpacksUiAction {
     CancelUpdatePreview,
 }
 
-/// Renders the main Modpacks section (`.zip` import preview, safe update diff, and Phase 5–6 hooks).
+/// Renders the main Modpacks section (Share Code import, `.zip` import preview, safe update diff).
 #[allow(clippy::too_many_arguments)]
 pub fn render_modpacks_section(
     ui: &mut egui::Ui,
@@ -875,6 +953,8 @@ pub fn render_modpacks_section(
     origins: &HashMap<String, ModpackOrigin>,
     active_instance_id: Option<&str>,
     hytale_running: bool,
+    share_code_input: &mut String,
+    import_share_code: Option<&str>,
     import_preview: Option<&ModpackPreview>,
     import_instance_name: &mut String,
     update_diff: Option<&ModpackUpdateDiff>,
@@ -922,6 +1002,49 @@ pub fn render_modpacks_section(
     ScrollArea::vertical()
         .id_salt("modpacks_main_scroll")
         .show(ui, |ui| {
+            // 0. Import by 8-Character Share Code
+            Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Import by Share Code")
+                            .size(15.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let enter_pressed = ui
+                            .add(
+                                egui::TextEdit::singleline(share_code_input)
+                                    .hint_text("Paste 8-character code (e.g. AB23-CD45)...")
+                                    .desired_width(280.0),
+                            )
+                            .lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                        let can_fetch = !is_busy && !share_code_input.trim().is_empty();
+                        let fetch_btn = Button::new(
+                            RichText::new("Fetch & Preview")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_CRYSTAL);
+                        if (ui.add_enabled(can_fetch, fetch_btn).clicked() || enter_pressed)
+                            && can_fetch
+                        {
+                            action = Some(ModpacksUiAction::FetchShareCode(
+                                share_code_input.trim().to_owned(),
+                            ));
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+
             // 1. Active Import Preview Panel
             if let Some(preview) = import_preview {
                 let m = &preview.manifest;
@@ -932,12 +1055,29 @@ pub fn render_modpacks_section(
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!("Import Preview: {} v{}", m.name, m.version))
-                                .size(18.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Import Preview: {} v{}", m.name, m.version))
+                                    .size(18.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            if let Some(code) = import_share_code {
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(138, 108, 255, 44))
+                                    .stroke(Stroke::new(1.0, ACCENT_CRYSTAL))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("Share Code: {code}"))
+                                                .monospace()
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        );
+                                    });
+                            }
+                        });
                         let author_str = if m.author.trim().is_empty() {
                             "Unknown author"
                         } else {
@@ -1068,6 +1208,7 @@ pub fn render_modpacks_section(
                                 action = Some(ModpacksUiAction::ConfirmImport {
                                     zip_path: preview.zip_path.clone(),
                                     new_instance_name: import_instance_name.trim().to_owned(),
+                                    share_code: import_share_code.map(ToOwned::to_owned),
                                 });
                             }
                             if ui.button("Cancel").clicked() {

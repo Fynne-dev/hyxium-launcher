@@ -279,6 +279,27 @@ pub async fn import_modpack_zip<P: PlatformOps>(
     cf_client: Option<&CurseForgeClient>,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<ImportReport> {
+    import_modpack_zip_with_share_code(
+        mgr,
+        zip_path,
+        new_instance_name,
+        cf_client,
+        cancel_flag,
+        None,
+    )
+    .await
+}
+
+/// Same as `import_modpack_zip`, while also recording the originating share code in
+/// `modpack_origin.json` when imported from the share server.
+pub async fn import_modpack_zip_with_share_code<P: PlatformOps>(
+    mgr: &InstanceManager<P>,
+    zip_path: &Path,
+    new_instance_name: &str,
+    cf_client: Option<&CurseForgeClient>,
+    cancel_flag: Option<&AtomicBool>,
+    share_code: Option<&str>,
+) -> Result<ImportReport> {
     let preview = preview_modpack_zip(zip_path, cf_client.is_some())?;
     let manifest = &preview.manifest;
 
@@ -356,7 +377,7 @@ pub async fn import_modpack_zip<P: PlatformOps>(
         pack_id: manifest.pack_id.clone(),
         pack_name: manifest.name.clone(),
         installed_version: manifest.version.clone(),
-        share_code: None,
+        share_code: share_code.map(ToOwned::to_owned),
         managed_curseforge_mods: manifest.curseforge_mods.clone(),
         managed_bundled_mods: manifest.bundled_local_mods.clone(),
         managed_mod_files,
