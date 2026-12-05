@@ -4,6 +4,7 @@ mod app;
 mod curseforge_ui;
 mod fonts;
 mod icon;
+mod modpacks_ui;
 mod mods_ui;
 mod theme;
 mod worker;
@@ -32,7 +33,7 @@ fn parse_launch_overrides() -> LaunchOverrides {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
-        if s == "--data-dir" {
+        if s == "--data-dir" || s == "--app-data" {
             if let Some(val) = args.next() {
                 app_data_dir = Some(PathBuf::from(val));
             }

@@ -8,6 +8,7 @@ pub mod curseforge;
 pub mod error;
 pub mod instances;
 pub mod logging;
+pub mod modpacks;
 pub mod mods;
 pub mod platform;
 pub mod secrets;
@@ -31,6 +32,21 @@ pub use instances::{
     SwitchJournal, SwitchOperation,
 };
 pub use logging::{redact_home_in_str, redact_home_path};
+pub use modpacks::export::{
+    ExportCandidateConfig, ExportCandidateMod, ExportCandidateWorld, ExportPlanRequest,
+    ExportReview, ExportScanCandidates, ExportSummary, PlannedEntryKind, PlannedZipEntry,
+    execute_zip_export, prepare_export_review, scan_instance_for_export,
+};
+pub use modpacks::import::{ImportReport, ModpackPreview, import_modpack_zip, preview_modpack_zip};
+pub use modpacks::scanner::{
+    FindingKind, FindingResolution, SecretFinding, apply_redactions_to_copy, scan_text_content,
+};
+pub use modpacks::update::{
+    ModpackUpdateDiff, ModpackUpdateReport, apply_modpack_update, preview_modpack_update,
+};
+pub use modpacks::{
+    MODPACK_FORMAT_VERSION, ModpackBundledMod, ModpackCurseForgeMod, ModpackManifest, ModpackOrigin,
+};
 pub use mods::{
     InstalledMod, InstanceModsReport, ModKind, ModManifest, ModWarning, WarningSeverity,
 };

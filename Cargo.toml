@@ -24,6 +24,8 @@ junction = "2.1"
 keyring = "4.2"
 md-5 = "0.11"
 open = "5.4"
+rand = "0.9"
+regex = "1.11"
 reqwest = { version = "0.13", features = ["json", "gzip", "query"] }
 rfd = "0.18"
 secrecy = "0.10"

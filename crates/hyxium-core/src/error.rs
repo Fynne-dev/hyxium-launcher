@@ -113,4 +113,26 @@ pub enum HyxiumError {
         expected: String,
         actual: String,
     },
+
+    #[error("Invalid modpack: {0}")]
+    InvalidModpack(String),
+
+    #[error("Unsafe archive path rejected (zip-slip protection): {0}")]
+    UnsafeArchivePath(String),
+
+    #[error("Archive safety limit exceeded: {0}")]
+    ArchiveLimitExceeded(String),
+
+    #[error(
+        "Export blocked: {0} potential secret or personal data finding(s) must be redacted, excluded, or confirmed first."
+    )]
+    UnresolvedSecretFindings(usize),
+
+    #[error(
+        "Cannot bundle local mod '{0}' without explicit redistribution permission confirmation."
+    )]
+    PermissionNotConfirmed(String),
+
+    #[error("Instance '{0}' was not imported from a modpack, so no baseline exists for diffing.")]
+    ModpackOriginMissing(String),
 }

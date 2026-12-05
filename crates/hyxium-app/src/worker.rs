@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,11 +9,15 @@ use hyxium_core::curseforge::install::{
 };
 use hyxium_core::{
     ApiKeySource, AppSettings, AvailableModUpdate, CfCategory, CfModFile, CfSearchQuery,
-    CfSearchResult, CfSortField, CurseForgeClient, HyxiumError, InstanceManager, InstanceMeta,
+    CfSearchResult, CfSortField, CurseForgeClient, ExportPlanRequest, ExportReview,
+    ExportScanCandidates, FindingResolution, HyxiumError, InstanceManager, InstanceMeta,
     InstanceModsReport, KeyringSecretStore, LinkStatus, ManualDownloadItem, ManualMatchResult,
-    NativePlatform, PlatformOps, RecoveryReport, WorldInfo, curseforge_key_source,
-    import_manual_file_for_item, redact_home_path, remove_user_curseforge_api_key,
+    ModpackOrigin, ModpackPreview, ModpackUpdateDiff, NativePlatform, PlatformOps, RecoveryReport,
+    WorldInfo, apply_modpack_update, curseforge_key_source, execute_zip_export,
+    import_manual_file_for_item, import_modpack_zip, prepare_export_review, preview_modpack_update,
+    preview_modpack_zip, redact_home_path, remove_user_curseforge_api_key,
     resolve_curseforge_api_key, save_user_curseforge_api_key, scan_folder_for_manual_matches,
+    scan_instance_for_export,
 };
 use secrecy::SecretString;
 use tokio::sync::mpsc;
@@ -127,6 +132,35 @@ pub enum WorkerCommand {
         item: ManualDownloadItem,
         picked_file: PathBuf,
     },
+    ScanExportCandidates {
+        instance_id: String,
+    },
+    PrepareExportReview {
+        instance_id: String,
+        request: Box<ExportPlanRequest>,
+    },
+    ExecuteZipExport {
+        instance_id: String,
+        review: Box<ExportReview>,
+        icon_src: Option<PathBuf>,
+        resolutions: HashMap<String, FindingResolution>,
+        output_zip: PathBuf,
+    },
+    PreviewModpackZip {
+        zip_path: PathBuf,
+    },
+    ImportModpackZip {
+        zip_path: PathBuf,
+        new_instance_name: String,
+    },
+    PreviewModpackUpdate {
+        instance_id: String,
+        zip_path: PathBuf,
+    },
+    ApplyModpackUpdate {
+        instance_id: String,
+        zip_path: PathBuf,
+    },
 }
 
 /// Snapshot of launcher state returned from the background worker to the UI thread.
@@ -135,6 +169,7 @@ pub struct StateSnapshot {
     pub app_data_dir: PathBuf,
     pub settings: AppSettings,
     pub instances: Vec<InstanceMeta>,
+    pub modpack_origins: HashMap<String, ModpackOrigin>,
     pub link_status: Option<LinkStatus>,
     pub hytale_running: Option<String>,
     pub curseforge_key_source: ApiKeySource,
@@ -193,6 +228,13 @@ pub enum WorkerEvent {
         instance_id: String,
         matches: Vec<ManualMatchResult>,
     },
+    ExportCandidatesLoaded(ExportScanCandidates),
+    ExportReviewReady(Box<ExportReview>),
+    ExportCompleted,
+    ModpackPreviewReady(Box<ModpackPreview>),
+    ModpackImported,
+    ModpackUpdateDiffReady(Box<ModpackUpdateDiff>),
+    ModpackUpdated,
 }
 
 /// Handle held by the UI thread to submit commands and drain worker events without blocking.
@@ -358,6 +400,12 @@ impl WorkerState {
     fn emit_snapshot(&self, tx: &mpsc::UnboundedSender<WorkerEvent>, ctx: &egui::Context) {
         let mgr = self.manager_or_fallback();
         let instances = mgr.list_instances().unwrap_or_default();
+        let mut modpack_origins = HashMap::new();
+        for inst in &instances {
+            if let Ok(Some(origin)) = ModpackOrigin::load(&mgr.instance_dir(&inst.id)) {
+                modpack_origins.insert(inst.id.clone(), origin);
+            }
+        }
         let link_status = if self
             .settings
             .hytale_user_data_dir
@@ -378,6 +426,7 @@ impl WorkerState {
                 app_data_dir: self.app_data_dir.clone(),
                 settings: self.settings.clone(),
                 instances,
+                modpack_origins,
                 link_status,
                 hytale_running,
                 curseforge_key_source: key_source,
@@ -1281,6 +1330,279 @@ impl WorkerState {
                     }
                     Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
                 }
+            }
+            WorkerCommand::ScanExportCandidates { instance_id } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Scanning instance mods, configs, and worlds for export..."
+                            .to_owned(),
+                        progress: None,
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                match mgr.get_instance(&instance_id) {
+                    Ok(meta) => {
+                        let inst_dir = mgr.instance_dir(&instance_id);
+                        match scan_instance_for_export(&inst_dir, &meta) {
+                            Ok(candidates) => {
+                                Self::emit(
+                                    tx,
+                                    ctx,
+                                    WorkerEvent::ExportCandidatesLoaded(candidates),
+                                );
+                            }
+                            Err(err) => {
+                                Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                            }
+                        }
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::PrepareExportReview {
+                instance_id,
+                request,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Scanning selected configs for secrets and personal data..."
+                            .to_owned(),
+                        progress: Some(0.5),
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                match prepare_export_review(&inst_dir, &request) {
+                    Ok(review) => {
+                        Self::emit(tx, ctx, WorkerEvent::ExportReviewReady(Box::new(review)));
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::ExecuteZipExport {
+                instance_id,
+                review,
+                icon_src,
+                resolutions,
+                output_zip,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Exporting modpack .zip archive...".to_owned(),
+                        progress: Some(0.6),
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                match execute_zip_export(
+                    &inst_dir,
+                    &review,
+                    icon_src.as_deref(),
+                    &resolutions,
+                    &output_zip,
+                ) {
+                    Ok(summary) => {
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::InfoBanner(format!(
+                                "Exported modpack to {} ({} CurseForge refs, {} bundled mods, {} configs, {} redacted).",
+                                redact_home_path(&summary.output_path),
+                                summary.curseforge_mod_count,
+                                summary.bundled_local_mod_count,
+                                summary.override_file_count,
+                                summary.redacted_finding_count
+                            )),
+                        );
+                        Self::emit(tx, ctx, WorkerEvent::ExportCompleted);
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::PreviewModpackZip { zip_path } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Validating and inspecting modpack .zip...".to_owned(),
+                        progress: None,
+                    },
+                );
+                let has_key = curseforge_key_source(&KeyringSecretStore)
+                    .map(|s| s.has_key())
+                    .unwrap_or(false);
+                match preview_modpack_zip(&zip_path, has_key) {
+                    Ok(preview) => {
+                        Self::emit(tx, ctx, WorkerEvent::ModpackPreviewReady(Box::new(preview)));
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::ImportModpackZip {
+                zip_path,
+                new_instance_name,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: format!(
+                            "Importing modpack into new instance '{new_instance_name}'..."
+                        ),
+                        progress: Some(0.45),
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let cf_client = self.build_curseforge_client().ok();
+                match import_modpack_zip(
+                    &mgr,
+                    &zip_path,
+                    &new_instance_name,
+                    cf_client.as_ref(),
+                    Some(cancel_flag),
+                )
+                .await
+                {
+                    Ok(report) => {
+                        let manual_count = report.manual_downloads.len();
+                        let msg = if manual_count > 0 {
+                            format!(
+                                "Imported '{}' ({} CurseForge, {} bundled, {} overrides). {} mod(s) need manual download.",
+                                report.instance.name,
+                                report.installed_cf_mods.len(),
+                                report.installed_bundled_mods.len(),
+                                report.extracted_override_files,
+                                manual_count
+                            )
+                        } else {
+                            format!(
+                                "Imported '{}' ({} CurseForge, {} bundled, {} overrides).",
+                                report.instance.name,
+                                report.installed_cf_mods.len(),
+                                report.installed_bundled_mods.len(),
+                                report.extracted_override_files
+                            )
+                        };
+                        Self::emit(tx, ctx, WorkerEvent::InfoBanner(msg));
+                        if !report.manual_downloads.is_empty() {
+                            Self::emit(
+                                tx,
+                                ctx,
+                                WorkerEvent::ManualDownloadsNeeded {
+                                    instance_id: report.instance.id.clone(),
+                                    items: report.manual_downloads.clone(),
+                                },
+                            );
+                        }
+                        Self::emit(tx, ctx, WorkerEvent::ModpackImported);
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                self.emit_snapshot(tx, ctx);
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::PreviewModpackUpdate {
+                instance_id,
+                zip_path,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Computing safe modpack update diff...".to_owned(),
+                        progress: None,
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                let has_key = curseforge_key_source(&KeyringSecretStore)
+                    .map(|s| s.has_key())
+                    .unwrap_or(false);
+                match preview_modpack_update(&inst_dir, &instance_id, &zip_path, has_key) {
+                    Ok(diff) => {
+                        Self::emit(tx, ctx, WorkerEvent::ModpackUpdateDiffReady(Box::new(diff)));
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::ApplyModpackUpdate {
+                instance_id,
+                zip_path,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Applying safe modpack update (backing up changed configs, keeping Saves & user mods)..."
+                            .to_owned(),
+                        progress: Some(0.5),
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let cf_client = self.build_curseforge_client().ok();
+                match apply_modpack_update(
+                    &mgr,
+                    &instance_id,
+                    self.settings.active_instance_id.as_deref(),
+                    &zip_path,
+                    cf_client.as_ref(),
+                    Some(cancel_flag),
+                )
+                .await
+                {
+                    Ok(report) => {
+                        let backup_note = report
+                            .backup_dir
+                            .as_ref()
+                            .map(|p| {
+                                format!(
+                                    " Backed up {} config(s) to {}.",
+                                    report.backed_up_configs.len(),
+                                    redact_home_path(p)
+                                )
+                            })
+                            .unwrap_or_default();
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::InfoBanner(format!(
+                                "Updated modpack {} → {} (+{} installed/updated, -{} removed, {} user mods kept).{}",
+                                report.from_version,
+                                report.to_version,
+                                report.added_or_updated_mods.len(),
+                                report.removed_mods.len(),
+                                report.preserved_user_mods.len(),
+                                backup_note
+                            )),
+                        );
+                        if !report.manual_downloads.is_empty() {
+                            Self::emit(
+                                tx,
+                                ctx,
+                                WorkerEvent::ManualDownloadsNeeded {
+                                    instance_id: instance_id.clone(),
+                                    items: report.manual_downloads.clone(),
+                                },
+                            );
+                        }
+                        Self::emit(tx, ctx, WorkerEvent::ModpackUpdated);
+                        self.emit_instance_content(&instance_id, tx, ctx);
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                self.emit_snapshot(tx, ctx);
+                Self::emit(tx, ctx, WorkerEvent::Idle);
             }
             WorkerCommand::LoadInstanceIcon { .. } | WorkerCommand::CfFetchRemoteIcon { .. } => {}
         }

@@ -8,8 +8,8 @@ use egui::{
 };
 use hyxium_core::{
     ApiKeySource, AppSettings, AvailableModUpdate, CURSEFORGE_CONSOLE_URL, InstanceMeta,
-    InstanceModsReport, LinkKind, LinkStatus, ManualDownloadItem, RecoveryReport, WorldInfo,
-    default_downloads_dir, redact_home_path,
+    InstanceModsReport, LinkKind, LinkStatus, ManualDownloadItem, ModpackOrigin, ModpackPreview,
+    ModpackUpdateDiff, RecoveryReport, WorldInfo, default_downloads_dir, redact_home_path,
 };
 use secrecy::SecretString;
 
@@ -18,6 +18,10 @@ use crate::curseforge_ui::{
     render_key_setup_screen, render_manual_download_window, render_updates_banner,
 };
 use crate::icon::crystal_color_image;
+use crate::modpacks_ui::{
+    ExportWizardAction, ExportWizardState, ModpacksUiAction, render_export_wizard_window,
+    render_modpacks_section,
+};
 use crate::mods_ui::{ModsUiAction, render_mods_panel};
 use crate::theme::{
     ACCENT_CRYSTAL, ACCENT_DANGER, ACCENT_PLAY, ACCENT_WARNING, BG_CARD, BG_CARD_ACTIVE,
@@ -82,8 +86,10 @@ enum ModalDialog {
         display_name: String,
     },
     ConfirmRestoreOriginal,
-    SharePlaceholder {
+    ShareInstance {
+        instance_id: String,
         instance_name: String,
+        game_version: Option<String>,
     },
 }
 
@@ -106,6 +112,7 @@ pub struct HyxiumApp {
     app_data_dir: PathBuf,
     settings: AppSettings,
     instances: Vec<InstanceMeta>,
+    modpack_origins: HashMap<String, ModpackOrigin>,
     link_status: Option<LinkStatus>,
     hytale_running: Option<String>,
     curseforge_key_source: ApiKeySource,
@@ -138,6 +145,12 @@ pub struct HyxiumApp {
     cf_remote_icons: HashMap<u64, TextureHandle>,
     cf_requested_icons: HashSet<u64>,
     manual_download: Option<ManualDownloadState>,
+
+    // Phase 4 Modpacks state
+    export_wizard: Option<ExportWizardState>,
+    import_preview: Option<ModpackPreview>,
+    import_instance_name: String,
+    update_diff: Option<ModpackUpdateDiff>,
 
     // Banners, busy state & dialogs
     busy_label: Option<String>,
@@ -185,6 +198,7 @@ impl HyxiumApp {
             app_data_dir,
             settings: AppSettings::default(),
             instances: Vec::new(),
+            modpack_origins: HashMap::new(),
             link_status: None,
             hytale_running: None,
             curseforge_key_source: ApiKeySource::None,
@@ -213,6 +227,10 @@ impl HyxiumApp {
             cf_remote_icons: HashMap::new(),
             cf_requested_icons: HashSet::new(),
             manual_download: None,
+            export_wizard: None,
+            import_preview: None,
+            import_instance_name: String::new(),
+            update_diff: None,
             busy_label: Some("Starting Hyxium Launcher...".to_owned()),
             busy_progress: None,
             info_banner: None,
@@ -359,6 +377,36 @@ impl HyxiumApp {
                         names.join(", ")
                     ));
                 }
+                WorkerEvent::ExportCandidatesLoaded(candidates) => {
+                    if let Some(ref mut wizard) = self.export_wizard
+                        && wizard.instance_id == candidates.instance_id
+                    {
+                        wizard.apply_candidates(candidates);
+                    }
+                }
+                WorkerEvent::ExportReviewReady(review) => {
+                    if let Some(ref mut wizard) = self.export_wizard {
+                        wizard.apply_review(*review);
+                    }
+                }
+                WorkerEvent::ExportCompleted => {
+                    self.export_wizard = None;
+                }
+                WorkerEvent::ModpackPreviewReady(preview) => {
+                    self.import_instance_name = preview.manifest.name.clone();
+                    self.import_preview = Some(*preview);
+                    self.section = NavSection::Modpacks;
+                }
+                WorkerEvent::ModpackImported => {
+                    self.import_preview = None;
+                    self.import_instance_name.clear();
+                }
+                WorkerEvent::ModpackUpdateDiffReady(diff) => {
+                    self.update_diff = Some(*diff);
+                }
+                WorkerEvent::ModpackUpdated => {
+                    self.update_diff = None;
+                }
             }
         }
     }
@@ -371,6 +419,7 @@ impl HyxiumApp {
         self.app_data_dir = snap.app_data_dir;
         self.settings = snap.settings;
         self.instances = snap.instances;
+        self.modpack_origins = snap.modpack_origins;
         self.link_status = snap.link_status;
         self.hytale_running = snap.hytale_running;
         self.curseforge_key_source = snap.curseforge_key_source;
@@ -491,6 +540,55 @@ impl HyxiumApp {
     }
 
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        // On the Modpacks screen, dragging a `.zip` file previews & imports it as a modpack.
+        if self.section == NavSection::Modpacks {
+            let is_hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            if is_hovering {
+                let screen = ctx.content_rect();
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::unique("hyxium_modpack_drop_overlay"),
+                ));
+                painter.rect_filled(
+                    screen,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(14, 12, 26, 210),
+                );
+                painter.rect_stroke(
+                    screen.shrink(24.0),
+                    CornerRadius::same(16),
+                    Stroke::new(2.5, ACCENT_CRYSTAL),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    screen.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Drop a modpack .zip file to preview and import",
+                    egui::FontId::proportional(20.0),
+                    Color32::WHITE,
+                );
+            }
+
+            let dropped_zip = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .find(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                    })
+            });
+            if let Some(zip_path) = dropped_zip
+                && !self.is_busy()
+            {
+                self.worker
+                    .send(WorkerCommand::PreviewModpackZip { zip_path });
+            }
+            return;
+        }
+
         let Some((target_id, target_name)) = self.drag_drop_target_instance() else {
             return;
         };
@@ -708,17 +806,16 @@ impl eframe::App for HyxiumApp {
                         }
                     }
                     NavSection::Mods => self.render_mods_section(ui),
-                    NavSection::Modpacks => self.render_placeholder_section(
-                        ui,
-                        "Modpacks",
-                        "Modpack .zip import/export (Phase 4), Share Codes (Phase 5), and the Public Modpacks browser (Phase 6) will live here.",
-                    ),
+                    NavSection::Modpacks => self.render_modpacks_tab(ui),
                     NavSection::Settings => self.render_settings(ui),
                 }
             });
 
         // Drag-and-drop overlay & file installation
         self.handle_drag_and_drop(&ctx);
+
+        // Modpack .zip export wizard window
+        self.render_export_wizard_overlay(&ctx);
 
         // Manual download window (and opt-in Downloads folder watcher strictly while open)
         self.render_manual_download_overlay(&ctx);
@@ -729,6 +826,96 @@ impl eframe::App for HyxiumApp {
 }
 
 impl HyxiumApp {
+    fn render_modpacks_tab(&mut self, ui: &mut egui::Ui) {
+        let is_busy = self.is_busy();
+        let hytale_running = self.hytale_running.is_some();
+        if let Some(action) = render_modpacks_section(
+            ui,
+            &self.instances,
+            &self.modpack_origins,
+            self.settings.active_instance_id.as_deref(),
+            hytale_running,
+            self.import_preview.as_ref(),
+            &mut self.import_instance_name,
+            self.update_diff.as_ref(),
+            is_busy,
+        ) {
+            match action {
+                ModpacksUiAction::PickZipToImport(zip_path) => {
+                    self.worker
+                        .send(WorkerCommand::PreviewModpackZip { zip_path });
+                }
+                ModpacksUiAction::ConfirmImport {
+                    zip_path,
+                    new_instance_name,
+                } => {
+                    self.worker.send(WorkerCommand::ImportModpackZip {
+                        zip_path,
+                        new_instance_name,
+                    });
+                }
+                ModpacksUiAction::CancelImportPreview => {
+                    self.import_preview = None;
+                    self.import_instance_name.clear();
+                }
+                ModpacksUiAction::PickUpdateZip {
+                    instance_id,
+                    zip_path,
+                } => {
+                    self.worker.send(WorkerCommand::PreviewModpackUpdate {
+                        instance_id,
+                        zip_path,
+                    });
+                }
+                ModpacksUiAction::ConfirmApplyUpdate {
+                    instance_id,
+                    zip_path,
+                } => {
+                    self.worker.send(WorkerCommand::ApplyModpackUpdate {
+                        instance_id,
+                        zip_path,
+                    });
+                }
+                ModpacksUiAction::CancelUpdatePreview => {
+                    self.update_diff = None;
+                }
+            }
+        }
+    }
+
+    fn render_export_wizard_overlay(&mut self, ctx: &egui::Context) {
+        let Some(mut wizard) = self.export_wizard.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        if let Some(act) = render_export_wizard_window(ctx, &mut wizard, self.is_busy()) {
+            match act {
+                ExportWizardAction::PrepareReview(request) => {
+                    self.worker.send(WorkerCommand::PrepareExportReview {
+                        instance_id: wizard.instance_id.clone(),
+                        request,
+                    });
+                }
+                ExportWizardAction::ExecuteExport { output_zip } => {
+                    if let Some(review) = wizard.review.clone() {
+                        self.worker.send(WorkerCommand::ExecuteZipExport {
+                            instance_id: wizard.instance_id.clone(),
+                            review: Box::new(review),
+                            icon_src: wizard.icon_path.clone(),
+                            resolutions: wizard.resolutions.clone(),
+                            output_zip,
+                        });
+                    }
+                }
+                ExportWizardAction::Close => {
+                    keep_open = false;
+                }
+            }
+        }
+        if keep_open {
+            self.export_wizard = Some(wizard);
+        }
+    }
     fn open_manual_download_window(&mut self, instance_id: String, items: Vec<ManualDownloadItem>) {
         let instance_name = self
             .instances
@@ -1319,8 +1506,10 @@ impl HyxiumApp {
                             .min_size(Vec2::new(106.0, 34.0))
                             .corner_radius(CornerRadius::same(8));
                         if ui.add_enabled(!self.is_busy(), share_btn).clicked() {
-                            self.modal = Some(ModalDialog::SharePlaceholder {
+                            self.modal = Some(ModalDialog::ShareInstance {
+                                instance_id: inst.id.clone(),
                                 instance_name: inst.name.clone(),
+                                game_version: inst.game_version.clone(),
                             });
                         }
                     });
@@ -1434,8 +1623,10 @@ impl HyxiumApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let share_btn = Button::new("Share").min_size(Vec2::new(82.0, 32.0));
                 if ui.add_enabled(!self.is_busy(), share_btn).clicked() {
-                    self.modal = Some(ModalDialog::SharePlaceholder {
+                    self.modal = Some(ModalDialog::ShareInstance {
+                        instance_id: inst.id.clone(),
                         instance_name: inst.name.clone(),
+                        game_version: inst.game_version.clone(),
                     });
                 }
 
@@ -2338,24 +2529,6 @@ impl HyxiumApp {
         });
     }
 
-    fn render_placeholder_section(&self, ui: &mut egui::Ui, title: &str, body: &str) {
-        ui.label(
-            RichText::new(title)
-                .size(24.0)
-                .strong()
-                .color(Color32::WHITE),
-        );
-        ui.add_space(10.0);
-        Frame::new()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                ui.label(RichText::new(body).color(TEXT_MUTED));
-            });
-    }
-
     fn render_modal(&mut self, ctx: &egui::Context) {
         let Some(mut modal) = self.modal.take() else {
             return;
@@ -2585,18 +2758,111 @@ impl HyxiumApp {
                         });
                     });
             }
-            ModalDialog::SharePlaceholder { instance_name } => {
+            ModalDialog::ShareInstance {
+                instance_id,
+                instance_name,
+                game_version,
+            } => {
                 egui::Window::new(format!("Share '{instance_name}'"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
-                        ui.set_min_width(380.0);
-                        ui.label("Sharing options coming in Phases 4–6:");
-                        ui.add_space(6.0);
-                        ui.label("1. Export .zip modpack (Phase 4)");
-                        ui.label("2. 8-character Share Code (Phase 5)");
-                        ui.label("3. Publish to Modpacks Browser (Phase 6)");
+                        ui.set_min_width(420.0);
+                        ui.label(
+                            RichText::new("Choose how you want to share this instance as a modpack:")
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(10.0);
+
+                        // 1. Export .zip (fully working offline)
+                        Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0, ACCENT_CRYSTAL))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("1. Export .zip Modpack")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Works offline without any server. Choose mods, configs, and optional worlds, review every file, and scan for secrets before exporting.",
+                                    )
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(6.0);
+                                let btn = Button::new(
+                                    RichText::new("Open Export Wizard...")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_CRYSTAL);
+                                if ui.add(btn).clicked() {
+                                    self.export_wizard = Some(ExportWizardState::new(
+                                        instance_id.clone(),
+                                        instance_name.clone(),
+                                        game_version.clone(),
+                                    ));
+                                    self.worker.send(WorkerCommand::ScanExportCandidates {
+                                        instance_id: instance_id.clone(),
+                                    });
+                                    keep_open = false;
+                                }
+                            });
+
+                        ui.add_space(8.0);
+
+                        // 2. Share Code (Phase 5)
+                        Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("2. Share Code (Phase 5)")
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Upload config-only manifest to your share server and get an 8-character share code.",
+                                    )
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+
+                        ui.add_space(8.0);
+
+                        // 3. Publish Publicly (Phase 6)
+                        Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("3. Publish to Modpacks Browser (Phase 6)")
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "List the modpack publicly in Hyxium Launcher's Modpacks browser with versioned updates.",
+                                    )
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+
                         ui.add_space(12.0);
                         if ui.button("Close").clicked() {
                             keep_open = false;
