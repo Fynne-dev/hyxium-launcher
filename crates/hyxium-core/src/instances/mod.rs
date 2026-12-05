@@ -818,6 +818,87 @@ impl<P: PlatformOps> InstanceManager<P> {
         Ok(meta)
     }
 
+    /// Scans all mods in an instance's `Mods/` folder and runs dependency/duplicate diagnostics.
+    pub fn list_instance_mods(&self, instance_id: &str) -> Result<crate::mods::InstanceModsReport> {
+        let _meta = self.get_instance(instance_id)?;
+        crate::mods::scan_mods_dir(&self.instance_mods_dir(instance_id))
+    }
+
+    /// Installs local `.jar`/`.zip` mod files into an instance, blocking if the target instance
+    /// is currently active while Hytale is running.
+    pub fn install_instance_mods(
+        &self,
+        instance_id: &str,
+        active_instance_id: Option<&str>,
+        files: &[PathBuf],
+    ) -> Result<Vec<crate::mods::InstalledMod>> {
+        let _meta = self.get_instance(instance_id)?;
+        if active_instance_id == Some(instance_id) {
+            self.ensure_hytale_closed()?;
+        }
+        crate::mods::install_local_mod_files(&self.instance_mods_dir(instance_id), files)
+    }
+
+    /// Enables or disables a mod in an instance, blocking if active while Hytale is running.
+    pub fn set_instance_mod_enabled(
+        &self,
+        instance_id: &str,
+        active_instance_id: Option<&str>,
+        file_name: &str,
+        enabled: bool,
+    ) -> Result<String> {
+        let _meta = self.get_instance(instance_id)?;
+        if active_instance_id == Some(instance_id) {
+            self.ensure_hytale_closed()?;
+        }
+        crate::mods::set_mod_enabled(&self.instance_mods_dir(instance_id), file_name, enabled)
+    }
+
+    /// Removes a mod from an instance (to Recycle Bin), blocking if active while Hytale runs.
+    pub fn remove_instance_mod(
+        &self,
+        instance_id: &str,
+        active_instance_id: Option<&str>,
+        file_name: &str,
+    ) -> Result<()> {
+        let _meta = self.get_instance(instance_id)?;
+        if active_instance_id == Some(instance_id) {
+            self.ensure_hytale_closed()?;
+        }
+        crate::mods::remove_mod(
+            &self.instance_mods_dir(instance_id),
+            file_name,
+            &self.platform,
+        )
+    }
+
+    /// Lists all worlds in an instance's `Saves/` folder.
+    pub fn list_instance_worlds(&self, instance_id: &str) -> Result<Vec<crate::worlds::WorldInfo>> {
+        let _meta = self.get_instance(instance_id)?;
+        crate::worlds::list_worlds(&self.instance_saves_dir(instance_id))
+    }
+
+    /// Toggles one or more mods in a world's `config.json` (with automatic backup), blocking if
+    /// the instance is active while Hytale is running.
+    pub fn set_world_mods_batch(
+        &self,
+        instance_id: &str,
+        active_instance_id: Option<&str>,
+        world_folder: &str,
+        updates: &[(String, bool)],
+    ) -> Result<PathBuf> {
+        let _meta = self.get_instance(instance_id)?;
+        if active_instance_id == Some(instance_id) {
+            self.ensure_hytale_closed()?;
+        }
+        crate::worlds::set_world_mods_batch(
+            &self.instance_saves_dir(instance_id),
+            world_folder,
+            updates,
+            &self.backups_root(),
+        )
+    }
+
     fn repair_links_to_instance(&self, instance_id: &str, allow_replace_real: bool) -> Result<()> {
         let inst_mods = self.instance_mods_dir(instance_id);
         let inst_saves = self.instance_saves_dir(instance_id);

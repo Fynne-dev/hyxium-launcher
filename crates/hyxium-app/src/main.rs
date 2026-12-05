@@ -3,8 +3,10 @@
 mod app;
 mod fonts;
 mod icon;
+mod mods_ui;
 mod theme;
 mod worker;
+mod worlds_ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

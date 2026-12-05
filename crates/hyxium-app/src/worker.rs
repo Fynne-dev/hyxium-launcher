@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::ColorImage;
 use hyxium_core::{
-    AppSettings, InstanceManager, InstanceMeta, LinkStatus, NativePlatform, PlatformOps,
-    RecoveryReport, redact_home_path,
+    AppSettings, InstanceManager, InstanceMeta, InstanceModsReport, LinkStatus, NativePlatform,
+    PlatformOps, RecoveryReport, WorldInfo, redact_home_path,
 };
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
@@ -52,6 +52,27 @@ pub enum WorkerCommand {
         instance_id: String,
         icon_path: PathBuf,
     },
+    LoadInstanceContent {
+        instance_id: String,
+    },
+    AddLocalMods {
+        instance_id: String,
+        files: Vec<PathBuf>,
+    },
+    ToggleModEnabled {
+        instance_id: String,
+        file_name: String,
+        enabled: bool,
+    },
+    RemoveMod {
+        instance_id: String,
+        file_name: String,
+    },
+    SetWorldModsBatch {
+        instance_id: String,
+        world_folder: String,
+        updates: Vec<(String, bool)>,
+    },
 }
 
 /// Snapshot of launcher state returned from the background worker to the UI thread.
@@ -79,6 +100,11 @@ pub enum WorkerEvent {
     IconLoaded {
         instance_id: String,
         image: ColorImage,
+    },
+    InstanceContentLoaded {
+        instance_id: String,
+        mods: InstanceModsReport,
+        worlds: Vec<WorldInfo>,
     },
 }
 
@@ -618,8 +644,160 @@ impl WorkerState {
                 );
                 self.emit_snapshot(tx, ctx);
             }
+            WorkerCommand::LoadInstanceContent { instance_id } => {
+                self.emit_instance_content(&instance_id, tx, ctx);
+            }
+            WorkerCommand::AddLocalMods { instance_id, files } => {
+                let total = files.len();
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: format!("Installing {total} local mod file(s)..."),
+                        progress: Some(0.5),
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                match mgr.install_instance_mods(
+                    &instance_id,
+                    self.settings.active_instance_id.as_deref(),
+                    &files,
+                ) {
+                    Ok(added) => {
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::InfoBanner(format!(
+                                "Installed {} mod file(s) into instance '{}'.",
+                                added.len(),
+                                instance_id
+                            )),
+                        );
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                self.emit_instance_content(&instance_id, tx, ctx);
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::ToggleModEnabled {
+                instance_id,
+                file_name,
+                enabled,
+            } => {
+                let mgr = self.manager_or_fallback();
+                match mgr.set_instance_mod_enabled(
+                    &instance_id,
+                    self.settings.active_instance_id.as_deref(),
+                    &file_name,
+                    enabled,
+                ) {
+                    Ok(_) => {
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::InfoBanner(format!(
+                                "{} '{}'.",
+                                if enabled { "Enabled" } else { "Disabled" },
+                                file_name
+                            )),
+                        );
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                self.emit_instance_content(&instance_id, tx, ctx);
+            }
+            WorkerCommand::RemoveMod {
+                instance_id,
+                file_name,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: format!("Moving '{file_name}' to Recycle Bin..."),
+                        progress: Some(0.5),
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                match mgr.remove_instance_mod(
+                    &instance_id,
+                    self.settings.active_instance_id.as_deref(),
+                    &file_name,
+                ) {
+                    Ok(()) => {
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::InfoBanner(format!("Moved '{file_name}' to Recycle Bin.")),
+                        );
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                self.emit_instance_content(&instance_id, tx, ctx);
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::SetWorldModsBatch {
+                instance_id,
+                world_folder,
+                updates,
+            } => {
+                let mgr = self.manager_or_fallback();
+                match mgr.set_world_mods_batch(
+                    &instance_id,
+                    self.settings.active_instance_id.as_deref(),
+                    &world_folder,
+                    &updates,
+                ) {
+                    Ok(backup_path) => {
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::InfoBanner(format!(
+                                "Updated world '{}' config.json (backup saved to {}).",
+                                world_folder,
+                                redact_home_path(&backup_path)
+                            )),
+                        );
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                self.emit_instance_content(&instance_id, tx, ctx);
+            }
             WorkerCommand::LoadInstanceIcon { .. } => {}
         }
+    }
+
+    fn emit_instance_content(
+        &self,
+        instance_id: &str,
+        tx: &mpsc::UnboundedSender<WorkerEvent>,
+        ctx: &egui::Context,
+    ) {
+        let mgr = self.manager_or_fallback();
+        let mods = match mgr.list_instance_mods(instance_id) {
+            Ok(report) => report,
+            Err(err) => {
+                Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                return;
+            }
+        };
+        let worlds = match mgr.list_instance_worlds(instance_id) {
+            Ok(w) => w,
+            Err(err) => {
+                Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                Vec::new()
+            }
+        };
+
+        Self::emit(
+            tx,
+            ctx,
+            WorkerEvent::InstanceContentLoaded {
+                instance_id: instance_id.to_owned(),
+                mods,
+                worlds,
+            },
+        );
     }
 }
 

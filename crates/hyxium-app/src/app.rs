@@ -6,15 +6,18 @@ use egui::{
     TextureHandle, TextureOptions, Vec2,
 };
 use hyxium_core::{
-    AppSettings, InstanceMeta, LinkKind, LinkStatus, RecoveryReport, redact_home_path,
+    AppSettings, InstanceMeta, InstanceModsReport, LinkKind, LinkStatus, RecoveryReport, WorldInfo,
+    redact_home_path,
 };
 
 use crate::icon::crystal_color_image;
+use crate::mods_ui::{ModsUiAction, render_mods_panel};
 use crate::theme::{
     ACCENT_CRYSTAL, ACCENT_DANGER, ACCENT_PLAY, ACCENT_WARNING, BG_CARD, BG_CARD_ACTIVE,
     BG_PRIMARY, BG_SIDEBAR, BORDER_SUBTLE, TEXT_MUTED,
 };
 use crate::worker::{BackgroundWorker, StateSnapshot, WorkerCommand, WorkerEvent};
+use crate::worlds_ui::{WorldsUiAction, render_worlds_panel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavSection {
@@ -46,6 +49,11 @@ enum ModalDialog {
     ConfirmDelete {
         id: String,
         name: String,
+    },
+    ConfirmRemoveMod {
+        instance_id: String,
+        file_name: String,
+        display_name: String,
     },
     ConfirmRestoreOriginal,
     SharePlaceholder {
@@ -81,9 +89,15 @@ pub struct HyxiumApp {
     settings_dirty: bool,
     show_diagnostics: bool,
 
-    // Instance editing draft
+    // Instance editing draft & Phase 2 mod/world state
     instance_draft: Option<InstanceSettingsDraft>,
     search_query: String,
+    mods_section_instance_id: Option<String>,
+    instance_mods: HashMap<String, InstanceModsReport>,
+    instance_worlds: HashMap<String, Vec<WorldInfo>>,
+    mods_filter: String,
+    worlds_filter: String,
+    selected_world: Option<String>,
 
     // Banners, busy state & dialogs
     busy_label: Option<String>,
@@ -140,6 +154,12 @@ impl HyxiumApp {
             show_diagnostics: false,
             instance_draft: None,
             search_query: String::new(),
+            mods_section_instance_id: None,
+            instance_mods: HashMap::new(),
+            instance_worlds: HashMap::new(),
+            mods_filter: String::new(),
+            worlds_filter: String::new(),
+            selected_world: None,
             busy_label: Some("Starting Hyxium Launcher...".to_owned()),
             busy_progress: None,
             info_banner: None,
@@ -183,6 +203,14 @@ impl HyxiumApp {
                         TextureOptions::LINEAR,
                     );
                     self.instance_textures.insert(instance_id, tex);
+                }
+                WorkerEvent::InstanceContentLoaded {
+                    instance_id,
+                    mods,
+                    worlds,
+                } => {
+                    self.instance_mods.insert(instance_id.clone(), mods);
+                    self.instance_worlds.insert(instance_id, worlds);
                 }
             }
         }
@@ -270,7 +298,10 @@ impl HyxiumApp {
 
     fn open_instance_detail(&mut self, inst: &InstanceMeta) {
         self.selected_instance_id = Some(inst.id.clone());
-        self.instance_tab = InstanceTab::Settings;
+        self.instance_tab = InstanceTab::Mods;
+        self.selected_world = None;
+        self.mods_filter.clear();
+        self.worlds_filter.clear();
         self.instance_draft = Some(InstanceSettingsDraft {
             instance_id: inst.id.clone(),
             name: inst.name.clone(),
@@ -278,6 +309,151 @@ impl HyxiumApp {
             new_icon_src: None,
             clear_icon: false,
         });
+        self.worker.send(WorkerCommand::LoadInstanceContent {
+            instance_id: inst.id.clone(),
+        });
+    }
+
+    /// Returns the instance ID currently targeted for drag-and-drop mod installation.
+    fn drag_drop_target_instance(&self) -> Option<(String, String)> {
+        let target_id = match self.section {
+            NavSection::Instances => self.selected_instance_id.as_deref()?,
+            NavSection::Mods => self.mods_section_instance_id.as_deref()?,
+            NavSection::Modpacks | NavSection::Settings => return None,
+        };
+        let inst = self.instances.iter().find(|i| i.id == target_id)?;
+        Some((inst.id.clone(), inst.name.clone()))
+    }
+
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let Some((target_id, target_name)) = self.drag_drop_target_instance() else {
+            return;
+        };
+
+        let is_hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if is_hovering {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("hyxium_drop_overlay"),
+            ));
+            painter.rect_filled(
+                screen,
+                0.0,
+                Color32::from_rgba_unmultiplied(14, 12, 26, 210),
+            );
+            painter.rect_stroke(
+                screen.shrink(24.0),
+                CornerRadius::same(16),
+                Stroke::new(2.5, ACCENT_CRYSTAL),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("Drop .jar or .zip mod files to install into '{target_name}'"),
+                egui::FontId::proportional(20.0),
+                Color32::WHITE,
+            );
+        }
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() && !self.is_busy() {
+            self.worker.send(WorkerCommand::AddLocalMods {
+                instance_id: target_id,
+                files: dropped,
+            });
+        }
+    }
+
+    fn handle_mods_ui_action(&mut self, instance_id: &str, action: ModsUiAction) {
+        match action {
+            ModsUiAction::AddFiles(files) => {
+                self.worker.send(WorkerCommand::AddLocalMods {
+                    instance_id: instance_id.to_owned(),
+                    files,
+                });
+            }
+            ModsUiAction::ToggleEnabled { file_name, enabled } => {
+                self.worker.send(WorkerCommand::ToggleModEnabled {
+                    instance_id: instance_id.to_owned(),
+                    file_name,
+                    enabled,
+                });
+            }
+            ModsUiAction::RequestRemove {
+                file_name,
+                display_name,
+            } => {
+                self.modal = Some(ModalDialog::ConfirmRemoveMod {
+                    instance_id: instance_id.to_owned(),
+                    file_name,
+                    display_name,
+                });
+            }
+            ModsUiAction::Refresh => {
+                self.worker.send(WorkerCommand::LoadInstanceContent {
+                    instance_id: instance_id.to_owned(),
+                });
+            }
+            ModsUiAction::OpenModsFolder => {
+                let dir = self
+                    .app_data_dir
+                    .join("instances")
+                    .join(instance_id)
+                    .join("Mods");
+                if let Err(err) = open::that(&dir) {
+                    self.error_banner = Some(format!("Failed to open Mods folder: {err}"));
+                }
+            }
+        }
+    }
+
+    fn handle_worlds_ui_action(&mut self, instance_id: &str, action: WorldsUiAction) {
+        match action {
+            WorldsUiAction::SetWorldModsBatch {
+                world_folder,
+                updates,
+            } => {
+                self.worker.send(WorkerCommand::SetWorldModsBatch {
+                    instance_id: instance_id.to_owned(),
+                    world_folder,
+                    updates,
+                });
+            }
+            WorldsUiAction::OpenSavesFolder => {
+                let dir = self
+                    .app_data_dir
+                    .join("instances")
+                    .join(instance_id)
+                    .join("Saves");
+                if let Err(err) = open::that(&dir) {
+                    self.error_banner = Some(format!("Failed to open Saves folder: {err}"));
+                }
+            }
+            WorldsUiAction::OpenWorldFolder(world_folder) => {
+                let dir = self
+                    .app_data_dir
+                    .join("instances")
+                    .join(instance_id)
+                    .join("Saves")
+                    .join(world_folder);
+                if let Err(err) = open::that(&dir) {
+                    self.error_banner = Some(format!("Failed to open world folder: {err}"));
+                }
+            }
+            WorldsUiAction::Refresh => {
+                self.worker.send(WorkerCommand::LoadInstanceContent {
+                    instance_id: instance_id.to_owned(),
+                });
+            }
+        }
     }
 
     fn build_redacted_diagnostics(&self) -> String {
@@ -366,11 +542,7 @@ impl eframe::App for HyxiumApp {
                             self.render_instances_grid(ui);
                         }
                     }
-                    NavSection::Mods => self.render_placeholder_section(
-                        ui,
-                        "Mods",
-                        "Local mod management (Phase 2) and CurseForge browsing (Phase 3) will live here.",
-                    ),
+                    NavSection::Mods => self.render_mods_section(ui),
                     NavSection::Modpacks => self.render_placeholder_section(
                         ui,
                         "Modpacks",
@@ -380,6 +552,9 @@ impl eframe::App for HyxiumApp {
                 }
             });
 
+        // Drag-and-drop overlay & file installation
+        self.handle_drag_and_drop(&ctx);
+
         // Active modal dialog (if any)
         self.render_modal(&ctx);
     }
@@ -387,6 +562,55 @@ impl eframe::App for HyxiumApp {
 
 impl HyxiumApp {
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        // Reserve the compact status footer at the bottom of the sidebar first so it sizes
+        // strictly to its content without stretching.
+        egui::Panel::bottom("hyxium_sidebar_footer")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (dot_color, status_text) = match &self.hytale_running {
+                                Some(proc_name) => (ACCENT_DANGER, format!("Running: {proc_name}")),
+                                None => (ACCENT_PLAY, "Hytale closed".to_owned()),
+                            };
+                            ui.label(RichText::new("●").color(dot_color));
+                            ui.label(RichText::new(status_text).size(12.0).color(Color32::WHITE));
+                        });
+                        ui.add_space(4.0);
+                        let active_label = self
+                            .settings
+                            .active_instance_id
+                            .as_deref()
+                            .and_then(|id| self.instances.iter().find(|i| i.id == id))
+                            .map(|i| i.name.as_str())
+                            .unwrap_or("None");
+                        ui.label(
+                            RichText::new(format!("Active: {active_label}"))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .add_enabled(
+                                !self.is_busy(),
+                                Button::new("Refresh status")
+                                    .min_size(Vec2::new(ui.available_width(), 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.worker.send(WorkerCommand::RefreshAll);
+                        }
+                    });
+            });
+
         // Header with original dark crystal icon
         ui.horizontal(|ui| {
             if let Some(ref tex) = self.brand_icon_tex {
@@ -448,50 +672,6 @@ impl HyxiumApp {
             }
             ui.add_space(4.0);
         }
-
-        // Push status card to bottom
-        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            Frame::new()
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (dot_color, status_text) = match &self.hytale_running {
-                            Some(proc_name) => (ACCENT_DANGER, format!("Running: {proc_name}")),
-                            None => (ACCENT_PLAY, "Hytale closed".to_owned()),
-                        };
-                        ui.label(RichText::new("●").color(dot_color));
-                        ui.label(RichText::new(status_text).size(12.0).color(Color32::WHITE));
-                    });
-                    ui.add_space(4.0);
-                    let active_label = self
-                        .settings
-                        .active_instance_id
-                        .as_deref()
-                        .and_then(|id| self.instances.iter().find(|i| i.id == id))
-                        .map(|i| i.name.as_str())
-                        .unwrap_or("None");
-                    ui.label(
-                        RichText::new(format!("Active: {active_label}"))
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(8.0);
-                    if ui
-                        .add_enabled(
-                            !self.is_busy(),
-                            Button::new("Refresh status")
-                                .min_size(Vec2::new(ui.available_width(), 26.0)),
-                        )
-                        .clicked()
-                    {
-                        self.worker.send(WorkerCommand::RefreshAll);
-                    }
-                });
-        });
     }
 
     fn render_banners(&mut self, ui: &mut egui::Ui) {
@@ -721,7 +901,7 @@ impl HyxiumApp {
         }
 
         ScrollArea::vertical().show(ui, |ui| {
-            let card_width = 300.0;
+            let card_width = 310.0;
             let spacing = 14.0;
             let cols = ((ui.available_width() + spacing) / (card_width + spacing))
                 .floor()
@@ -747,6 +927,7 @@ impl HyxiumApp {
         } else {
             Stroke::new(1.0, BORDER_SUBTLE)
         };
+        let inner_width = width - 28.0;
 
         Frame::new()
             .fill(bg)
@@ -754,148 +935,168 @@ impl HyxiumApp {
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
-                ui.set_width(width - 28.0);
+                // Explicitly switch back to top-down vertical layout inside the horizontal row.
+                ui.vertical(|ui| {
+                    ui.set_width(inner_width);
+                    ui.set_max_width(inner_width);
 
-                // Top row: icon + name + active badge
-                ui.horizontal(|ui| {
-                    if let Some(tex) = self.instance_icon_texture(inst) {
-                        ui.image((tex.id(), Vec2::splat(48.0)));
-                    }
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&inst.name)
-                                    .size(16.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                            if is_active {
-                                Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(46, 168, 114, 48))
-                                    .stroke(Stroke::new(1.0, ACCENT_PLAY))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("ACTIVE")
-                                                .size(10.0)
-                                                .strong()
-                                                .color(ACCENT_PLAY),
-                                        );
-                                    });
-                            }
+                    // Top row: icon + name + active badge
+                    ui.horizontal(|ui| {
+                        if let Some(tex) = self.instance_icon_texture(inst) {
+                            ui.image((tex.id(), Vec2::splat(48.0)));
+                        }
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(&inst.name)
+                                        .size(16.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                if is_active {
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(46, 168, 114, 48))
+                                        .stroke(Stroke::new(1.0, ACCENT_PLAY))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("ACTIVE")
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(ACCENT_PLAY),
+                                            );
+                                        });
+                                }
+                            });
+                            let played_str = match inst.last_played_at {
+                                Some(dt) => {
+                                    format!("Last played {}", dt.strftime("%Y-%m-%d %H:%M"))
+                                }
+                                None => "Never played".to_owned(),
+                            };
+                            ui.label(RichText::new(played_str).size(11.5).color(TEXT_MUTED));
                         });
-                        let played_str = match inst.last_played_at {
-                            Some(dt) => format!("Last played {}", dt.strftime("%Y-%m-%d %H:%M")),
-                            None => "Never played".to_owned(),
-                        };
-                        ui.label(RichText::new(played_str).size(11.5).color(TEXT_MUTED));
                     });
-                });
 
-                ui.add_space(8.0);
+                    ui.add_space(8.0);
 
-                let notes_preview = if inst.notes.trim().is_empty() {
-                    "No notes".to_owned()
-                } else {
-                    let mut preview: String = inst.notes.chars().take(72).collect();
-                    if inst.notes.chars().count() > 72 {
-                        preview.push_str("...");
-                    }
-                    preview
-                };
-                ui.label(RichText::new(notes_preview).size(12.0).color(TEXT_MUTED));
-
-                ui.add_space(12.0);
-
-                // Big Play button + Share button
-                let blocked_by_game = self.hytale_running.is_some();
-                ui.horizontal(|ui| {
-                    let play_btn = Button::new(
-                        RichText::new("▶  Play")
-                            .size(14.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(ACCENT_PLAY)
-                    .min_size(Vec2::new(142.0, 34.0))
-                    .corner_radius(CornerRadius::same(8));
-
-                    let play_resp = ui.add_enabled(!self.is_busy() && !blocked_by_game, play_btn);
-                    if play_resp.clicked() {
-                        self.worker.send(WorkerCommand::PlayInstance {
-                            id: inst.id.clone(),
-                        });
-                    }
-                    if blocked_by_game {
-                        play_resp
-                            .on_disabled_hover_text("Close Hytale before switching or launching.");
-                    }
-
-                    let share_btn = Button::new(RichText::new("Share").color(Color32::WHITE))
-                        .min_size(Vec2::new(96.0, 34.0))
-                        .corner_radius(CornerRadius::same(8));
-                    if ui.add_enabled(!self.is_busy(), share_btn).clicked() {
-                        self.modal = Some(ModalDialog::SharePlaceholder {
-                            instance_name: inst.name.clone(),
-                        });
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Secondary actions row
-                ui.horizontal(|ui| {
-                    if !is_active
-                        && ui
-                            .add_enabled(
-                                !self.is_busy() && !blocked_by_game,
-                                Button::new("Activate"),
-                            )
-                            .clicked()
-                    {
-                        self.worker.send(WorkerCommand::ActivateInstance {
-                            id: inst.id.clone(),
-                        });
-                    }
-
-                    if ui.button("Manage").clicked() {
-                        self.open_instance_detail(inst);
-                    }
-
-                    if ui
-                        .add_enabled(!self.is_busy(), Button::new("Duplicate"))
-                        .clicked()
-                    {
-                        self.modal = Some(ModalDialog::DuplicateInstance {
-                            source_id: inst.id.clone(),
-                            source_name: inst.name.clone(),
-                            new_name: format!("{} Copy", inst.name),
-                        });
-                    }
-
-                    let can_delete = !self.is_busy() && !is_active && !blocked_by_game;
-                    let del_resp = ui.add_enabled(
-                        can_delete,
-                        Button::new(RichText::new("Delete").color(if can_delete {
-                            ACCENT_DANGER
-                        } else {
-                            TEXT_MUTED
-                        })),
+                    let notes_preview = if inst.notes.trim().is_empty() {
+                        "No notes".to_owned()
+                    } else {
+                        let mut preview: String = inst.notes.chars().take(72).collect();
+                        if inst.notes.chars().count() > 72 {
+                            preview.push_str("...");
+                        }
+                        preview
+                    };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_width, 32.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(notes_preview).size(12.0).color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        },
                     );
-                    if del_resp.clicked() {
-                        self.modal = Some(ModalDialog::ConfirmDelete {
-                            id: inst.id.clone(),
-                            name: inst.name.clone(),
-                        });
-                    }
-                    if is_active {
-                        del_resp
-                            .on_disabled_hover_text("Switch to another instance before deleting.");
-                    }
+
+                    ui.add_space(10.0);
+
+                    // Big Play button + Share button
+                    let blocked_by_game = self.hytale_running.is_some();
+                    ui.horizontal(|ui| {
+                        let play_btn = Button::new(
+                            RichText::new("▶  Play")
+                                .size(14.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_PLAY)
+                        .min_size(Vec2::new(166.0, 34.0))
+                        .corner_radius(CornerRadius::same(8));
+
+                        let play_resp =
+                            ui.add_enabled(!self.is_busy() && !blocked_by_game, play_btn);
+                        if play_resp.clicked() {
+                            self.worker.send(WorkerCommand::PlayInstance {
+                                id: inst.id.clone(),
+                            });
+                        }
+                        if blocked_by_game {
+                            play_resp.on_disabled_hover_text(
+                                "Close Hytale before switching or launching.",
+                            );
+                        }
+
+                        let share_btn = Button::new(RichText::new("Share").color(Color32::WHITE))
+                            .min_size(Vec2::new(106.0, 34.0))
+                            .corner_radius(CornerRadius::same(8));
+                        if ui.add_enabled(!self.is_busy(), share_btn).clicked() {
+                            self.modal = Some(ModalDialog::SharePlaceholder {
+                                instance_name: inst.name.clone(),
+                            });
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Secondary actions row
+                    ui.horizontal_wrapped(|ui| {
+                        if !is_active
+                            && ui
+                                .add_enabled(
+                                    !self.is_busy() && !blocked_by_game,
+                                    Button::new("Activate"),
+                                )
+                                .clicked()
+                        {
+                            self.worker.send(WorkerCommand::ActivateInstance {
+                                id: inst.id.clone(),
+                            });
+                        }
+
+                        if ui.button("Manage").clicked() {
+                            self.open_instance_detail(inst);
+                        }
+
+                        if ui
+                            .add_enabled(!self.is_busy(), Button::new("Duplicate"))
+                            .clicked()
+                        {
+                            self.modal = Some(ModalDialog::DuplicateInstance {
+                                source_id: inst.id.clone(),
+                                source_name: inst.name.clone(),
+                                new_name: format!("{} Copy", inst.name),
+                            });
+                        }
+
+                        let can_delete = !self.is_busy() && !is_active && !blocked_by_game;
+                        let del_resp = ui.add_enabled(
+                            can_delete,
+                            Button::new(RichText::new("Delete").color(if can_delete {
+                                ACCENT_DANGER
+                            } else {
+                                TEXT_MUTED
+                            })),
+                        );
+                        if del_resp.clicked() {
+                            self.modal = Some(ModalDialog::ConfirmDelete {
+                                id: inst.id.clone(),
+                                name: inst.name.clone(),
+                            });
+                        }
+                        if is_active {
+                            del_resp.on_disabled_hover_text(
+                                "Switch to another instance before deleting.",
+                            );
+                        }
+                    });
                 });
             });
     }
@@ -984,24 +1185,148 @@ impl HyxiumApp {
         ui.separator();
         ui.add_space(12.0);
 
+        let blocked_for_this_instance = is_active && blocked;
+        let is_busy = self.is_busy();
+
         match self.instance_tab {
             InstanceTab::Mods => {
-                self.render_placeholder_section(
+                let report = self.instance_mods.get(&inst.id);
+                if let Some(action) = render_mods_panel(
                     ui,
-                    "Instance Mods",
-                    "Drag-and-drop .jar/.zip mods, manifest inspection, dependency checks, and enable/disable toggles arrive in Phase 2.",
-                );
+                    report,
+                    &mut self.mods_filter,
+                    is_busy,
+                    blocked_for_this_instance,
+                ) {
+                    self.handle_mods_ui_action(&inst.id, action);
+                }
             }
             InstanceTab::Worlds => {
-                self.render_placeholder_section(
+                let worlds = self.instance_worlds.get(&inst.id).map(Vec::as_slice);
+                let report = self.instance_mods.get(&inst.id);
+                if let Some(action) = render_worlds_panel(
                     ui,
-                    "Instance Worlds",
-                    "Per-world mod toggles (editing Saves/<World>/config.json with automatic backups) arrive in Phase 2.",
-                );
+                    worlds,
+                    report,
+                    &mut self.selected_world,
+                    &mut self.worlds_filter,
+                    is_busy,
+                    blocked_for_this_instance,
+                ) {
+                    self.handle_worlds_ui_action(&inst.id, action);
+                }
             }
             InstanceTab::Settings => {
                 self.render_instance_settings_tab(ui, &inst, is_active, blocked);
             }
+        }
+    }
+
+    fn render_mods_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Mods")
+                        .size(24.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.label(
+                    RichText::new(
+                        "Manage local .jar/.zip mods per instance. CurseForge search and one-click installs arrive in Phase 3.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_MUTED),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+
+        if self.instances.is_empty() {
+            Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Create or import an instance in the Instances tab first.")
+                            .color(TEXT_MUTED),
+                    );
+                });
+            return;
+        }
+
+        // Ensure a valid instance is selected (prefer active instance, otherwise first).
+        let valid = self
+            .mods_section_instance_id
+            .as_deref()
+            .is_some_and(|id| self.instances.iter().any(|i| i.id == id));
+        if !valid {
+            let default_id = self
+                .settings
+                .active_instance_id
+                .clone()
+                .filter(|id| self.instances.iter().any(|i| &i.id == id))
+                .or_else(|| self.instances.first().map(|i| i.id.clone()));
+            self.mods_section_instance_id = default_id.clone();
+            if let Some(id) = default_id {
+                self.worker
+                    .send(WorkerCommand::LoadInstanceContent { instance_id: id });
+            }
+        }
+
+        let Some(mut chosen_id) = self.mods_section_instance_id.clone() else {
+            return;
+        };
+        let prev_id = chosen_id.clone();
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Target Instance:").strong());
+            let current_name = self
+                .instances
+                .iter()
+                .find(|i| i.id == chosen_id)
+                .map(|i| i.name.as_str())
+                .unwrap_or("Select instance");
+
+            egui::ComboBox::from_id_salt("mods_section_instance_picker")
+                .selected_text(current_name)
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for inst in &self.instances {
+                        ui.selectable_value(&mut chosen_id, inst.id.clone(), &inst.name);
+                    }
+                });
+        });
+
+        if chosen_id != prev_id {
+            self.mods_section_instance_id = Some(chosen_id.clone());
+            self.worker.send(WorkerCommand::LoadInstanceContent {
+                instance_id: chosen_id.clone(),
+            });
+        } else if !self.instance_mods.contains_key(&chosen_id) {
+            self.worker.send(WorkerCommand::LoadInstanceContent {
+                instance_id: chosen_id.clone(),
+            });
+        }
+
+        ui.add_space(10.0);
+
+        let is_active = self.settings.active_instance_id.as_deref() == Some(chosen_id.as_str());
+        let blocked_for_this_instance = is_active && self.hytale_running.is_some();
+        let is_busy = self.is_busy();
+        let report = self.instance_mods.get(&chosen_id);
+
+        if let Some(action) = render_mods_panel(
+            ui,
+            report,
+            &mut self.mods_filter,
+            is_busy,
+            blocked_for_this_instance,
+        ) {
+            self.handle_mods_ui_action(&chosen_id, action);
         }
     }
 
@@ -1476,6 +1801,45 @@ impl HyxiumApp {
                             {
                                 self.worker
                                     .send(WorkerCommand::DeleteInstance { id: id.clone() });
+                                keep_open = false;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            ModalDialog::ConfirmRemoveMod {
+                instance_id,
+                file_name,
+                display_name,
+            } => {
+                egui::Window::new("Confirm Remove Mod")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(360.0);
+                        ui.label(format!(
+                            "Move '{display_name}' ({file_name}) to the Recycle Bin?"
+                        ));
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Move to Recycle Bin")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_DANGER),
+                                )
+                                .clicked()
+                            {
+                                self.worker.send(WorkerCommand::RemoveMod {
+                                    instance_id: instance_id.clone(),
+                                    file_name: file_name.clone(),
+                                });
                                 keep_open = false;
                             }
                             if ui.button("Cancel").clicked() {

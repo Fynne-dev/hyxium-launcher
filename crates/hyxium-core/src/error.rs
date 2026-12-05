@@ -66,4 +66,19 @@ pub enum HyxiumError {
 
     #[error("Recovery failed: {0}")]
     RecoveryFailed(String),
+
+    #[error("Invalid mod file '{file}': {reason}")]
+    InvalidModFile { file: String, reason: String },
+
+    #[error("Mod file '{0}' is already installed in this instance.")]
+    ModAlreadyInstalled(String),
+
+    #[error("Mod file '{0}' was not found in this instance.")]
+    ModNotFound(String),
+
+    #[error("World '{0}' was not found or has no config.json.")]
+    WorldNotFound(String),
+
+    #[error("Invalid world config.json for '{world}': {reason}")]
+    InvalidWorldConfig { world: String, reason: String },
 }

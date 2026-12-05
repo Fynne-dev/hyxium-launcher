@@ -30,5 +30,8 @@ desktop.ini
 .vscode/
 .idea/
 
-# Local prompt / working notes (not part of open-source repo)
+# Local prompt / working notes / ad-hoc test dirs (never commit)
 Hyxium-Launcher-Prompt.md
+/$testRoot/
+/HyxiumData/
+/FakeHytale/
