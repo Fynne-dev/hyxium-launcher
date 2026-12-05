@@ -112,7 +112,7 @@ jobs:
       - name: Package Windows installers (NSIS & WiX)
         shell: pwsh
         run: |
-          cargo packager --release --formats nsis,wix
+          cargo packager --config Packager.toml --release --formats nsis,wix
 
       - name: Stage Windows artifacts
         shell: pwsh

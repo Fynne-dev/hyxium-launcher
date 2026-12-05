@@ -31,7 +31,7 @@ binaries = [
 ]
 
 [nsis]
-install-mode = "currentUser"
+installer-mode = "currentUser"
 installer-icon = "assets/icon.ico"
 compression = "lzma"
 languages = ["English"]
