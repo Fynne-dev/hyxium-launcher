@@ -1,0 +1,150 @@
+name: Release
+
+# Strictly tag-only releases. Never runs on pull requests or branch pushes,
+# ensuring secrets are never exposed to PRs or non-release builds.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & Package Windows Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches workspace and Packager versions
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          $cargoToml = Get-Content -Raw Cargo.toml
+          $packagerToml = Get-Content -Raw Packager.toml
+          if ($cargoToml -notmatch "(?m)^version\s*=\s*`"$([regex]::Escape($tag))`"") {
+            Write-Error "Tag v$tag does not match version in Cargo.toml."
+            exit 1
+          }
+          if ($packagerToml -notmatch "(?m)^version\s*=\s*`"$([regex]::Escape($tag))`"") {
+            Write-Error "Tag v$tag does not match version in Packager.toml."
+            exit 1
+          }
+          Write-Host "Verified release version: $tag"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace tests without secrets
+        run: cargo test --workspace --all-targets
+
+      - name: Build release binary with remapped paths
+        shell: pwsh
+        env:
+          # Only injected on version-tag releases. Never echoed or logged.
+          # If unset in repository secrets, builds cleanly with no built-in key.
+          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $userProfile = $env:USERPROFILE
+
+          # Use CARGO_ENCODED_RUSTFLAGS (0x1f-separated) so paths with spaces are handled safely.
+          $sep = [string][char]0x1f
+          $env:CARGO_ENCODED_RUSTFLAGS = @(
+            "--remap-path-prefix=$ws=/src"
+            "--remap-path-prefix=$cargoHome=/cargo"
+            "--remap-path-prefix=$rustupHome=/rustup"
+            "--remap-path-prefix=$userProfile=/user"
+          ) -join $sep
+
+          # Also trim C/C++ __FILE__ macros (e.g. aws-lc-sys) compiled by MSVC cl.exe.
+          $trimFlags = "/d1trimfile:`"$cargoHome`" /d1trimfile:`"$ws`" /d1trimfile:`"$userProfile`""
+          $env:CL = $trimFlags
+          $env:CFLAGS = $trimFlags
+
+          cargo build --release --locked -p hyxium-app
+
+      - name: Verify no build-machine paths leaked into binary
+        shell: pwsh
+        run: |
+          $bin = "target/release/HyxiumLauncher.exe"
+          if (-not (Test-Path $bin)) {
+            Write-Error "Expected binary not found: $bin"
+            exit 1
+          }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $bin))
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+          $leaks = @()
+          foreach ($needle in @($env:USERPROFILE, $env:GITHUB_WORKSPACE, "Users\$($env:USERNAME)", "Users/$($env:USERNAME)")) {
+            if ($needle -and $needle.Length -ge 4 -and (
+                $ascii.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $utf16.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+              )) {
+              $leaks += $needle
+            }
+          }
+          if ($leaks.Count -gt 0) {
+            Write-Error "Detected unremapped host paths/username in release binary!"
+            exit 1
+          }
+          Write-Host "Binary path leak check (ASCII + UTF-16) passed."
+
+      - name: Install cargo-packager
+        uses: taiki-e/install-action@cargo-packager
+
+      - name: Package Windows installers (NSIS & WiX)
+        shell: pwsh
+        run: |
+          cargo packager --release --formats nsis,wix
+
+      - name: Stage release artifacts and SHA-256 checksums
+        shell: pwsh
+        run: |
+          $stage = "release-artifacts"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $tag = "${{ github.ref_name }}"
+
+          # Portable zip containing HyxiumLauncher.exe and LICENSE
+          $portableDir = Join-Path $stage "portable"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item "target/release/HyxiumLauncher.exe" (Join-Path $portableDir "HyxiumLauncher.exe")
+          Copy-Item "LICENSE" (Join-Path $portableDir "LICENSE")
+          $portableZip = Join-Path $stage "HyxiumLauncher-$tag-windows-x86_64-portable.zip"
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $portableZip -Force
+          Remove-Item -Recurse -Force $portableDir
+
+          # Collect NSIS (.exe) and WiX (.msi) installers generated by cargo-packager
+          Get-ChildItem -Path "target/release" -File | Where-Object {
+            ($_.Extension -eq ".msi" -or ($_.Extension -eq ".exe" -and $_.Name -ne "HyxiumLauncher.exe"))
+          } | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $stage $_.Name)
+          }
+
+          # Generate SHA256SUMS.txt
+          $checksumLines = Get-ChildItem -Path $stage -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $checksumPath = Join-Path $stage "SHA256SUMS.txt"
+          Set-Content -Path $checksumPath -Value $checksumLines -Encoding ascii
+          Get-Content $checksumPath
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          generate_release_notes: true
+          files: |
+            release-artifacts/*

@@ -1,0 +1,40 @@
+# cargo-packager configuration for Hyxium Launcher
+# Build Windows installers after compiling the release binary:
+#   cargo build --release -p hyxium-app
+#   cargo packager --release --formats nsis,wix
+
+name = "hyxium-launcher"
+product-name = "Hyxium Launcher"
+version = "0.1.0"
+identifier = "io.github.fynne-dev.hyxium-launcher"
+description = "An unofficial instance and modpack manager for Hytale"
+long-description = """
+Hyxium Launcher is an unofficial, open-source companion for Hytale written in 100% Rust.
+Manage isolated instances, per-instance and per-world mods, CurseForge mod installs,
+and shareable modpacks via .zip archives, 8-character share codes, or the Public Modpacks browser.
+Signing in, game updates, and launching Hytale always happen in the official Hytale Launcher.
+"""
+authors = ["Fynne"]
+publisher = "Fynne"
+homepage = "https://github.com/Fynne-dev/hyxium-launcher"
+license-file = "LICENSE"
+copyright = "Copyright (c) 2026 Fynne"
+out-dir = "./target/release"
+
+icons = [
+  "assets/icon.ico",
+  "assets/icon.png",
+]
+
+binaries = [
+  { path = "HyxiumLauncher", main = true },
+]
+
+[nsis]
+install-mode = "currentUser"
+installer-icon = "assets/icon.ico"
+compression = "lzma"
+languages = ["English"]
+
+[wix]
+languages = ["en-US"]

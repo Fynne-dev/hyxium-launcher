@@ -318,7 +318,7 @@ impl ShareClient {
         Ok(())
     }
 
-    /// Lists publicly published modpacks (used in Phase 6 Public Modpacks browser).
+    /// Lists publicly published modpacks for the Public Modpacks browser.
     pub async fn list_public_packs(
         &self,
         query_text: Option<&str>,

@@ -2469,7 +2469,7 @@ impl HyxiumApp {
                     });
 
                     ui.add_space(10.0);
-                    ui.label("Share Server URL (used in Phases 5–6)");
+                    ui.label("Share Server URL (optional — for share codes & Public Modpacks)");
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.settings_share_url_input)
                             .desired_width(360.0),
@@ -2678,6 +2678,45 @@ impl HyxiumApp {
                             self.set_info_banner("Copied redacted diagnostics to clipboard.");
                         }
                     }
+                });
+
+            ui.add_space(14.0);
+
+            // About card
+            Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().min(720.0));
+                    ui.label(
+                        RichText::new(format!("Hyxium Launcher v{}", env!("CARGO_PKG_VERSION")))
+                            .size(16.0)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("An unofficial instance and modpack manager for Hytale.")
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Not affiliated with or endorsed by Hypixel Studios. Signing in, game updates, and launching Hytale always happen in the official Hytale Launcher.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("GitHub Repository ↗").clicked() {
+                            let _ = open::that(env!("CARGO_PKG_REPOSITORY"));
+                        }
+                        if ui.button("CurseForge Developer Console ↗").clicked() {
+                            let _ = open::that(CURSEFORGE_CONSOLE_URL);
+                        }
+                    });
                 });
         });
     }

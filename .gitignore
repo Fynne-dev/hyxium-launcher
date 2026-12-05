@@ -1,5 +1,7 @@
-# Rust build artifacts
+# Rust build & packaging artifacts
 /target
+/dist
+/release-artifacts
 **/*.rs.bk
 
 # Environment & secrets (never commit real secrets)
