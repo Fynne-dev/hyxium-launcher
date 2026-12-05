@@ -1,0 +1,34 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Environment & secrets (never commit real secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Databases, logs & backups
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.bak
+/data/
+/backups/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local prompt / working notes (not part of open-source repo)
+Hyxium-Launcher-Prompt.md

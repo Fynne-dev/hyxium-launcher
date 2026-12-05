@@ -1,0 +1,26 @@
+[package]
+name = "hyxium-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hyxium Launcher desktop application (egui/eframe)"
+
+[[bin]]
+name = "HyxiumLauncher"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+hyxium-core = { version = "0.1.0", path = "../hyxium-core" }
+image.workspace = true
+open.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

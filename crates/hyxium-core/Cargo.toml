@@ -1,0 +1,30 @@
+[package]
+name = "hyxium-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core library for Hyxium Launcher (instances, mods, modpacks)"
+
+[dependencies]
+directories.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+trash.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+junction.workspace = true
+winreg.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+open.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

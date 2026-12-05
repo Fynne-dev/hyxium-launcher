@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hyxium-core",
+    "crates/hyxium-app",
+    "crates/hyxium-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Fynne-dev/hyxium-launcher"
+
+[workspace.dependencies]
+directories = "6.0"
+eframe = "0.38"
+egui = "0.38"
+egui_extras = { version = "0.38", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+jiff = { version = "1.1", features = ["serde"] }
+junction = "2.1"
+open = "5.4"
+rfd = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.40"
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "fs", "macros", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+trash = "5.4"
+winreg = "0.56"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

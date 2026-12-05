@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#14131d"/>
+      <stop offset="100%" stop-color="#0b0a12"/>
+    </linearGradient>
+    <linearGradient id="facetTopLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7c5cff"/>
+      <stop offset="100%" stop-color="#3c2a7a"/>
+    </linearGradient>
+    <linearGradient id="facetTopRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a68cff"/>
+      <stop offset="100%" stop-color="#533aa8"/>
+    </linearGradient>
+    <linearGradient id="facetCenter" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#5c42b8"/>
+      <stop offset="100%" stop-color="#211842"/>
+    </linearGradient>
+    <linearGradient id="facetBottomLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2d2059"/>
+      <stop offset="100%" stop-color="#130e26"/>
+    </linearGradient>
+    <linearGradient id="facetBottomRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3e2b7a"/>
+      <stop offset="100%" stop-color="#191233"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded dark obsidian tile -->
+  <rect x="12" y="12" width="232" height="232" rx="48" fill="url(#bg)" stroke="#2f2654" stroke-width="4"/>
+  <!-- Outer dark crystal silhouette -->
+  <polygon points="128,28 194,88 176,184 128,228 80,184 62,88" fill="#18122b"/>
+  <!-- Top-left facet -->
+  <polygon points="128,28 62,88 104,116 128,84" fill="url(#facetTopLeft)"/>
+  <!-- Top-right facet -->
+  <polygon points="128,28 194,88 152,116 128,84" fill="url(#facetTopRight)"/>
+  <!-- Center core facet -->
+  <polygon points="128,84 152,116 128,176 104,116" fill="url(#facetCenter)"/>
+  <!-- Mid-left facet -->
+  <polygon points="62,88 104,116 80,184" fill="#2a1f52"/>
+  <!-- Mid-right facet -->
+  <polygon points="194,88 152,116 176,184" fill="#47338c"/>
+  <!-- Bottom-left facet -->
+  <polygon points="80,184 104,116 128,176 128,228" fill="url(#facetBottomLeft)"/>
+  <!-- Bottom-right facet -->
+  <polygon points="176,184 152,116 128,176 128,228" fill="url(#facetBottomRight)"/>
+  <!-- Crisp edge highlight lines -->
+  <polyline points="128,28 128,84 104,116 128,176 152,116 128,84" fill="none" stroke="#c8b8ff" stroke-opacity="0.45" stroke-width="2.5" stroke-linejoin="round"/>
+  <polygon points="128,28 194,88 176,184 128,228 80,184 62,88" fill="none" stroke="#9e87ff" stroke-opacity="0.65" stroke-width="3" stroke-linejoin="round"/>
+</svg>

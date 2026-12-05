@@ -1,0 +1,10 @@
+title = "Hyxium Launcher Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow fake placeholder values in .env.example and test fixtures"
+paths = [
+  '''^\.env\.example$''',
+]
