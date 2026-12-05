@@ -105,7 +105,9 @@ jobs:
           Write-Host "Binary path leak check (ASCII + UTF-16) passed."
 
       - name: Install cargo-packager
-        uses: taiki-e/install-action@cargo-packager
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager
 
       - name: Package Windows installers (NSIS & WiX)
         shell: pwsh
