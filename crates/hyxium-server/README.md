@@ -35,6 +35,19 @@ Then set `Share Server URL` in Hyxium Launcher **Settings** to `http://127.0.0.1
 
 ## Production Hosting with HTTPS & Zero IP Logging
 
+### Prebuilt Linux Binaries (GitHub Releases)
+
+Tagged releases publish prebuilt `hyxium-server` tarballs for both `linux-x86_64` and `linux-aarch64` (Oracle Ampere ARM), so you don't need to compile Rust on a small VPS:
+
+```bash
+ARCH="$(uname -m)" # x86_64 or aarch64
+TAG="v0.1.0"
+curl -fLO "https://github.com/Fynne-dev/hyxium-launcher/releases/download/${TAG}/hyxium-server-${TAG}-linux-${ARCH}.tar.gz"
+tar -xzf "hyxium-server-${TAG}-linux-${ARCH}.tar.gz"
+sudo install -m 755 hyxium-server /usr/local/bin/hyxium-server
+sudo systemctl restart hyxium-server
+```
+
 Run `hyxium-server` bound to localhost (`HYXIUM_SERVER_BIND=127.0.0.1:8080`) behind a TLS-terminating reverse proxy.
 
 ### Option A: Caddy (automatic HTTPS, access logs disabled)

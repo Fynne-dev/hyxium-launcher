@@ -11,7 +11,7 @@ use crate::logging::redact_home_path;
 pub const APP_DATA_FOLDER_NAME: &str = "HyxiumLauncher";
 
 const SETTINGS_FILE_NAME: &str = "settings.json";
-const DEFAULT_SHARE_SERVER_URL: &str = "http://127.0.0.1:8080";
+const FALLBACK_SHARE_SERVER_URL: &str = "http://127.0.0.1:8080";
 
 /// Persistent non-secret application settings stored in `settings.json`.
 ///
@@ -34,7 +34,14 @@ pub struct AppSettings {
 }
 
 fn default_share_server_url() -> String {
-    DEFAULT_SHARE_SERVER_URL.to_owned()
+    normalize_default_share_url(option_env!("HYXIUM_DEFAULT_SHARE_SERVER_URL"))
+}
+
+fn normalize_default_share_url(raw: Option<&str>) -> String {
+    raw.map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(FALLBACK_SHARE_SERVER_URL)
+        .to_owned()
 }
 
 impl Default for AppSettings {
@@ -161,6 +168,15 @@ mod tests {
         assert_eq!(loaded.active_instance_id, settings.active_instance_id);
         assert!(loaded.initialized_first_run);
         assert_eq!(loaded.share_server_url, "http://127.0.0.1:9000");
+        assert_eq!(normalize_default_share_url(None), "http://127.0.0.1:8080");
+        assert_eq!(
+            normalize_default_share_url(Some("   ")),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_default_share_url(Some(" https://share.example.test/ ")),
+            "https://share.example.test"
+        );
         Ok(())
     }
 }

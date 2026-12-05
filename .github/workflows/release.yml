@@ -8,14 +8,14 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release-windows:
-    name: Build & Package Windows Release
+  build-windows:
+    name: Build & Package Windows App
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     steps:
@@ -53,6 +53,9 @@ jobs:
           # Only injected on version-tag releases. Never echoed or logged.
           # If unset in repository secrets, builds cleanly with no built-in key.
           CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          # Optional public Share Server URL from GitHub Actions Variables.
+          # Falls back to http://127.0.0.1:8080 if unset.
+          HYXIUM_DEFAULT_SHARE_SERVER_URL: ${{ vars.HYXIUM_DEFAULT_SHARE_SERVER_URL }}
         run: |
           $ws = $env:GITHUB_WORKSPACE
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
@@ -109,7 +112,7 @@ jobs:
         run: |
           cargo packager --release --formats nsis,wix
 
-      - name: Stage release artifacts and SHA-256 checksums
+      - name: Stage Windows artifacts
         shell: pwsh
         run: |
           $stage = "release-artifacts"
@@ -132,14 +135,107 @@ jobs:
             Copy-Item $_.FullName (Join-Path $stage $_.Name)
           }
 
-          # Generate SHA256SUMS.txt
-          $checksumLines = Get-ChildItem -Path $stage -File | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)"
-          }
-          $checksumPath = Join-Path $stage "SHA256SUMS.txt"
-          Set-Content -Path $checksumPath -Value $checksumLines -Encoding ascii
-          Get-Content $checksumPath
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-artifacts/*
+
+  build-server-linux:
+    name: Build hyxium-server (${{ matrix.arch }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test hyxium-server
+        run: cargo test --locked -p hyxium-server
+
+      - name: Build hyxium-server with remapped paths (no secrets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ws="$GITHUB_WORKSPACE"
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+
+          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s\x1f%s' \
+            "--remap-path-prefix=${ws}=/src" \
+            "--remap-path-prefix=${cargo_home}=/cargo" \
+            "--remap-path-prefix=${rustup_home}=/rustup" \
+            "--remap-path-prefix=${HOME}=/user")"
+
+          # Trim C __FILE__ paths (e.g. bundled libsqlite3-sys) compiled by gcc.
+          export CFLAGS="-ffile-prefix-map=${ws}=/src -ffile-prefix-map=${cargo_home}=/cargo -ffile-prefix-map=${HOME}=/user"
+
+          cargo build --release --locked -p hyxium-server
+
+      - name: Verify no build-machine paths leaked into hyxium-server
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/release/hyxium-server"
+          test -x "$bin"
+          if grep -aFiq "$HOME" "$bin" || grep -aFiq "$GITHUB_WORKSPACE" "$bin"; then
+            echo "ERROR: Detected unremapped host paths in hyxium-server binary!" >&2
+            exit 1
+          fi
+          echo "Linux hyxium-server path leak check passed."
+
+      - name: Package hyxium-server tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ github.ref_name }}"
+          arch="${{ matrix.arch }}"
+          mkdir -p release-artifacts stage-bin
+          cp target/release/hyxium-server stage-bin/hyxium-server
+          cp LICENSE stage-bin/LICENSE
+          tar -czf "release-artifacts/hyxium-server-${tag}-linux-${arch}.tar.gz" -C stage-bin hyxium-server LICENSE
+          rm -rf stage-bin
+
+      - name: Upload Linux server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-${{ matrix.arch }}
+          path: release-artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-server-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all staged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
