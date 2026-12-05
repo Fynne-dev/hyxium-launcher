@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod curseforge_ui;
 mod fonts;
 mod icon;
 mod mods_ui;

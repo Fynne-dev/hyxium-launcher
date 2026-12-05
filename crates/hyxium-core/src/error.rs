@@ -81,4 +81,36 @@ pub enum HyxiumError {
 
     #[error("Invalid world config.json for '{world}': {reason}")]
     InvalidWorldConfig { world: String, reason: String },
+
+    #[error("Credential store error: {0}")]
+    SecretStore(String),
+
+    #[error("No CurseForge API key is configured. Add one in Settings or via the setup screen.")]
+    CurseForgeKeyMissing,
+
+    #[error(
+        "CurseForge rejected your API key (HTTP 401/403). Check or replace your key in Settings."
+    )]
+    CurseForgeKeyRejected,
+
+    #[error(
+        "CurseForge rate limit reached (HTTP 429). Please wait {retry_after_secs}s and try again."
+    )]
+    CurseForgeRateLimited { retry_after_secs: u64 },
+
+    #[error("Cannot reach CurseForge (offline or network error): {0}")]
+    CurseForgeOffline(String),
+
+    #[error("CurseForge API returned an error: {0}")]
+    CurseForgeApi(String),
+
+    #[error("Download blocked: invalid or insecure URL.")]
+    InsecureUrl,
+
+    #[error("Hash verification failed for '{file}': expected {expected}, got {actual}.")]
+    HashMismatch {
+        file: String,
+        expected: String,
+        actual: String,
+    },
 }

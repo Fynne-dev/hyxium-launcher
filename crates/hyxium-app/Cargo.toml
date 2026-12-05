@@ -18,6 +18,7 @@ hyxium-core = { version = "0.1.0", path = "../hyxium-core" }
 image.workspace = true
 open.workspace = true
 rfd.workspace = true
+secrecy.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

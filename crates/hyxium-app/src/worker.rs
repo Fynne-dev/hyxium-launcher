@@ -3,10 +3,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::ColorImage;
-use hyxium_core::{
-    AppSettings, InstanceManager, InstanceMeta, InstanceModsReport, LinkStatus, NativePlatform,
-    PlatformOps, RecoveryReport, WorldInfo, redact_home_path,
+use hyxium_core::curseforge::install::{
+    apply_mod_updates, check_instance_updates, install_mod_with_dependencies,
 };
+use hyxium_core::{
+    ApiKeySource, AppSettings, AvailableModUpdate, CfCategory, CfModFile, CfSearchQuery,
+    CfSearchResult, CfSortField, CurseForgeClient, HyxiumError, InstanceManager, InstanceMeta,
+    InstanceModsReport, KeyringSecretStore, LinkStatus, ManualDownloadItem, ManualMatchResult,
+    NativePlatform, PlatformOps, RecoveryReport, WorldInfo, curseforge_key_source,
+    import_manual_file_for_item, redact_home_path, remove_user_curseforge_api_key,
+    resolve_curseforge_api_key, save_user_curseforge_api_key, scan_folder_for_manual_matches,
+};
+use secrecy::SecretString;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -19,12 +27,14 @@ pub enum WorkerCommand {
     CreateInstance {
         name: String,
         notes: String,
+        game_version: Option<String>,
         icon_src: Option<PathBuf>,
     },
     UpdateInstance {
         id: String,
         name: String,
         notes: String,
+        game_version: Option<String>,
         icon_src: Option<PathBuf>,
         clear_icon: bool,
     },
@@ -73,6 +83,50 @@ pub enum WorkerCommand {
         world_folder: String,
         updates: Vec<(String, bool)>,
     },
+    TestCurseForgeKey {
+        key: SecretString,
+    },
+    SaveCurseForgeKey {
+        key: SecretString,
+    },
+    RemoveCurseForgeKey,
+    CfLoadMetadata,
+    CfInitAndSearch {
+        search_text: String,
+        category_id: Option<u64>,
+        game_version: Option<String>,
+        sort_field: CfSortField,
+        index: u32,
+    },
+    CfLoadModDetails {
+        mod_id: u64,
+    },
+    CfFetchRemoteIcon {
+        mod_id: u64,
+        url: String,
+    },
+    CfInstallMod {
+        instance_id: String,
+        project_id: u64,
+        file_id: Option<u64>,
+    },
+    CfCheckUpdates {
+        instance_id: String,
+    },
+    CfApplyUpdates {
+        instance_id: String,
+        updates: Vec<AvailableModUpdate>,
+    },
+    ScanManualDownloads {
+        instance_id: String,
+        watch_dir: PathBuf,
+        pending: Vec<ManualDownloadItem>,
+    },
+    ImportManualFile {
+        instance_id: String,
+        item: ManualDownloadItem,
+        picked_file: PathBuf,
+    },
 }
 
 /// Snapshot of launcher state returned from the background worker to the UI thread.
@@ -83,6 +137,7 @@ pub struct StateSnapshot {
     pub instances: Vec<InstanceMeta>,
     pub link_status: Option<LinkStatus>,
     pub hytale_running: Option<String>,
+    pub curseforge_key_source: ApiKeySource,
 }
 
 /// Events sent from the background worker back to the UI thread.
@@ -105,6 +160,38 @@ pub enum WorkerEvent {
         instance_id: String,
         mods: InstanceModsReport,
         worlds: Vec<WorldInfo>,
+    },
+    KeyTestResult {
+        ok: bool,
+        message: String,
+    },
+    CfKeyRejected,
+    CfMetadataLoaded {
+        game_id: u64,
+        categories: Vec<CfCategory>,
+        game_versions: Vec<String>,
+    },
+    CfSearchCompleted(CfSearchResult),
+    CfModDetailsLoaded {
+        mod_id: u64,
+        description: String,
+        files: Vec<CfModFile>,
+    },
+    CfRemoteIconLoaded {
+        mod_id: u64,
+        image: ColorImage,
+    },
+    CfUpdatesChecked {
+        instance_id: String,
+        updates: Vec<AvailableModUpdate>,
+    },
+    ManualDownloadsNeeded {
+        instance_id: String,
+        items: Vec<ManualDownloadItem>,
+    },
+    ManualMatchesFound {
+        instance_id: String,
+        matches: Vec<ManualMatchResult>,
     },
 }
 
@@ -154,8 +241,25 @@ impl BackgroundWorker {
                             }
                         });
                     }
+                    WorkerCommand::CfFetchRemoteIcon { mod_id, url } => {
+                        if let Ok(client) = state.build_curseforge_client() {
+                            let tx = evt_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                if let Ok(bytes) = client.fetch_icon_bytes(&url).await
+                                    && let Some(image) = decode_icon_bytes(&bytes)
+                                {
+                                    let _ =
+                                        tx.send(WorkerEvent::CfRemoteIconLoaded { mod_id, image });
+                                    ctx.request_repaint();
+                                }
+                            });
+                        }
+                    }
                     other => {
-                        state.handle_command(other, &evt_tx, &egui_ctx, &worker_cancel);
+                        state
+                            .handle_command(other, &evt_tx, &egui_ctx, &worker_cancel)
+                            .await;
                     }
                 }
             }
@@ -190,6 +294,10 @@ struct WorkerState {
     app_data_dir: PathBuf,
     settings: AppSettings,
     override_hytale_dir: Option<PathBuf>,
+    // Session-only in-memory CurseForge discovery cache (NEVER written to disk).
+    cf_hytale_game_id: Option<u64>,
+    cf_categories: Vec<CfCategory>,
+    cf_game_versions: Vec<String>,
 }
 
 impl WorkerState {
@@ -210,7 +318,18 @@ impl WorkerState {
             app_data_dir,
             settings,
             override_hytale_dir,
+            cf_hytale_game_id: None,
+            cf_categories: Vec::new(),
+            cf_game_versions: Vec::new(),
         }
+    }
+
+    fn build_curseforge_client(&self) -> hyxium_core::Result<CurseForgeClient> {
+        let (_, maybe_key) = resolve_curseforge_api_key(&KeyringSecretStore)?;
+        let Some(key) = maybe_key else {
+            return Err(HyxiumError::CurseForgeKeyMissing);
+        };
+        CurseForgeClient::new(key)
     }
 
     fn manager(&self) -> Option<InstanceManager<NativePlatform>> {
@@ -250,6 +369,7 @@ impl WorkerState {
             None
         };
         let hytale_running = NativePlatform.is_hytale_running().ok().flatten();
+        let key_source = curseforge_key_source(&KeyringSecretStore).unwrap_or(ApiKeySource::None);
 
         Self::emit(
             tx,
@@ -260,11 +380,12 @@ impl WorkerState {
                 instances,
                 link_status,
                 hytale_running,
+                curseforge_key_source: key_source,
             })),
         );
     }
 
-    fn handle_command(
+    async fn handle_command(
         &mut self,
         cmd: WorkerCommand,
         tx: &mpsc::UnboundedSender<WorkerEvent>,
@@ -372,6 +493,7 @@ impl WorkerState {
             WorkerCommand::CreateInstance {
                 name,
                 notes,
+                game_version,
                 icon_src,
             } => {
                 Self::emit(
@@ -383,7 +505,12 @@ impl WorkerState {
                     },
                 );
                 let mgr = self.manager_or_fallback();
-                match mgr.create_instance(&name, &notes, icon_src.as_deref()) {
+                match mgr.create_instance(
+                    &name,
+                    &notes,
+                    game_version.as_deref(),
+                    icon_src.as_deref(),
+                ) {
                     Ok(meta) => {
                         Self::emit(
                             tx,
@@ -400,6 +527,7 @@ impl WorkerState {
                 id,
                 name,
                 notes,
+                game_version,
                 icon_src,
                 clear_icon,
             } => {
@@ -412,7 +540,14 @@ impl WorkerState {
                     },
                 );
                 let mgr = self.manager_or_fallback();
-                match mgr.update_instance(&id, &name, &notes, icon_src.as_deref(), clear_icon) {
+                match mgr.update_instance(
+                    &id,
+                    &name,
+                    &notes,
+                    game_version.as_deref(),
+                    icon_src.as_deref(),
+                    clear_icon,
+                ) {
                     Ok(meta) => {
                         Self::emit(
                             tx,
@@ -763,8 +898,433 @@ impl WorkerState {
                 }
                 self.emit_instance_content(&instance_id, tx, ctx);
             }
-            WorkerCommand::LoadInstanceIcon { .. } => {}
+            WorkerCommand::TestCurseForgeKey { key } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Testing CurseForge API key...".to_owned(),
+                        progress: None,
+                    },
+                );
+                let result = match CurseForgeClient::new(key) {
+                    Ok(client) => match client.validate_key().await {
+                        Ok(()) => (true, "API key is valid!".to_owned()),
+                        Err(err) => (false, err.to_string()),
+                    },
+                    Err(err) => (false, err.to_string()),
+                };
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::KeyTestResult {
+                        ok: result.0,
+                        message: result.1,
+                    },
+                );
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::SaveCurseForgeKey { key } => {
+                match save_user_curseforge_api_key(&KeyringSecretStore, key) {
+                    Ok(()) => {
+                        self.cf_hytale_game_id = None;
+                        self.cf_categories.clear();
+                        self.cf_game_versions.clear();
+                        Self::emit(tx, ctx, WorkerEvent::InfoBanner("Key saved.".to_owned()));
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                self.emit_snapshot(tx, ctx);
+            }
+            WorkerCommand::RemoveCurseForgeKey => {
+                match remove_user_curseforge_api_key(&KeyringSecretStore) {
+                    Ok(()) => {
+                        self.cf_hytale_game_id = None;
+                        self.cf_categories.clear();
+                        self.cf_game_versions.clear();
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::InfoBanner(
+                                "Removed CurseForge API key from OS credential store.".to_owned(),
+                            ),
+                        );
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                self.emit_snapshot(tx, ctx);
+            }
+            WorkerCommand::CfLoadMetadata => {
+                if let Ok(client) = self.build_curseforge_client() {
+                    let _ = self.ensure_cf_metadata(&client, tx, ctx).await;
+                }
+            }
+            WorkerCommand::CfInitAndSearch {
+                search_text,
+                category_id,
+                game_version,
+                sort_field,
+                index,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Searching CurseForge for Hytale mods...".to_owned(),
+                        progress: None,
+                    },
+                );
+                match self.build_curseforge_client() {
+                    Ok(client) => match self.ensure_cf_metadata(&client, tx, ctx).await {
+                        Ok(game_id) => {
+                            let query = CfSearchQuery {
+                                game_id,
+                                search_filter: search_text,
+                                class_id: None,
+                                category_id,
+                                game_version,
+                                sort_field,
+                                index,
+                                page_size: 20,
+                            };
+                            match client.search_mods(&query).await {
+                                Ok(res) => {
+                                    Self::emit(tx, ctx, WorkerEvent::CfSearchCompleted(res));
+                                }
+                                Err(err) => self.emit_cf_error(err, tx, ctx),
+                            }
+                        }
+                        Err(err) => self.emit_cf_error(err, tx, ctx),
+                    },
+                    Err(err) => self.emit_cf_error(err, tx, ctx),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::CfLoadModDetails { mod_id } => match self.build_curseforge_client() {
+                Ok(client) => {
+                    let desc = client
+                        .get_mod_description_text(mod_id)
+                        .await
+                        .unwrap_or_default();
+                    match client.get_mod_files(mod_id).await {
+                        Ok(files) => {
+                            Self::emit(
+                                tx,
+                                ctx,
+                                WorkerEvent::CfModDetailsLoaded {
+                                    mod_id,
+                                    description: desc,
+                                    files,
+                                },
+                            );
+                        }
+                        Err(err) => self.emit_cf_error(err, tx, ctx),
+                    }
+                }
+                Err(err) => self.emit_cf_error(err, tx, ctx),
+            },
+            WorkerCommand::CfInstallMod {
+                instance_id,
+                project_id,
+                file_id,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Installing mod and required dependencies from CurseForge..."
+                            .to_owned(),
+                        progress: Some(0.45),
+                    },
+                );
+                if self.settings.active_instance_id.as_deref() == Some(instance_id.as_str())
+                    && let Ok(Some(running)) = NativePlatform.is_hytale_running()
+                {
+                    Self::emit(
+                        tx,
+                        ctx,
+                        WorkerEvent::ErrorBanner(HyxiumError::HytaleRunning(running).to_string()),
+                    );
+                    Self::emit(tx, ctx, WorkerEvent::Idle);
+                    return;
+                }
+
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                let preferred_game_version = mgr
+                    .get_instance(&instance_id)
+                    .ok()
+                    .and_then(|meta| meta.game_version);
+                match self.build_curseforge_client() {
+                    Ok(client) => {
+                        match install_mod_with_dependencies(
+                            &client,
+                            &inst_dir,
+                            project_id,
+                            file_id,
+                            preferred_game_version.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(summary) => {
+                                if !summary.installed_files.is_empty() {
+                                    Self::emit(
+                                        tx,
+                                        ctx,
+                                        WorkerEvent::InfoBanner(format!(
+                                            "Installed {} mod(s): {}",
+                                            summary.installed_files.len(),
+                                            summary.installed_files.join(", ")
+                                        )),
+                                    );
+                                } else if !summary.skipped_already_installed.is_empty()
+                                    && summary.manual_downloads.is_empty()
+                                {
+                                    Self::emit(
+                                        tx,
+                                        ctx,
+                                        WorkerEvent::InfoBanner(
+                                            "Mod is already installed in this instance.".to_owned(),
+                                        ),
+                                    );
+                                }
+                                if !summary.manual_downloads.is_empty() {
+                                    Self::emit(
+                                        tx,
+                                        ctx,
+                                        WorkerEvent::ManualDownloadsNeeded {
+                                            instance_id: instance_id.clone(),
+                                            items: summary.manual_downloads,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(err) => self.emit_cf_error(err, tx, ctx),
+                        }
+                    }
+                    Err(err) => self.emit_cf_error(err, tx, ctx),
+                }
+                self.emit_instance_content(&instance_id, tx, ctx);
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::CfCheckUpdates { instance_id } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Checking CurseForge for mod updates...".to_owned(),
+                        progress: None,
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                let preferred_game_version = mgr
+                    .get_instance(&instance_id)
+                    .ok()
+                    .and_then(|meta| meta.game_version);
+                match self.build_curseforge_client() {
+                    Ok(client) => match check_instance_updates(
+                        &client,
+                        &inst_dir,
+                        preferred_game_version.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(updates) => {
+                            let count = updates.len();
+                            Self::emit(
+                                tx,
+                                ctx,
+                                WorkerEvent::CfUpdatesChecked {
+                                    instance_id,
+                                    updates,
+                                },
+                            );
+                            if count == 0 {
+                                Self::emit(
+                                    tx,
+                                    ctx,
+                                    WorkerEvent::InfoBanner(
+                                        "All tracked CurseForge mods are up to date.".to_owned(),
+                                    ),
+                                );
+                            }
+                        }
+                        Err(err) => self.emit_cf_error(err, tx, ctx),
+                    },
+                    Err(err) => self.emit_cf_error(err, tx, ctx),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::CfApplyUpdates {
+                instance_id,
+                updates,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: format!("Updating {} mod(s)...", updates.len()),
+                        progress: Some(0.5),
+                    },
+                );
+                if self.settings.active_instance_id.as_deref() == Some(instance_id.as_str())
+                    && let Ok(Some(running)) = NativePlatform.is_hytale_running()
+                {
+                    Self::emit(
+                        tx,
+                        ctx,
+                        WorkerEvent::ErrorBanner(HyxiumError::HytaleRunning(running).to_string()),
+                    );
+                    Self::emit(tx, ctx, WorkerEvent::Idle);
+                    return;
+                }
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                match self.build_curseforge_client() {
+                    Ok(client) => {
+                        match apply_mod_updates(&client, &inst_dir, &updates, &NativePlatform).await
+                        {
+                            Ok(summary) => {
+                                if !summary.installed_files.is_empty() {
+                                    Self::emit(
+                                        tx,
+                                        ctx,
+                                        WorkerEvent::InfoBanner(format!(
+                                            "Updated {} mod(s): {}",
+                                            summary.installed_files.len(),
+                                            summary.installed_files.join(", ")
+                                        )),
+                                    );
+                                }
+                                if !summary.manual_downloads.is_empty() {
+                                    Self::emit(
+                                        tx,
+                                        ctx,
+                                        WorkerEvent::ManualDownloadsNeeded {
+                                            instance_id: instance_id.clone(),
+                                            items: summary.manual_downloads,
+                                        },
+                                    );
+                                }
+                                // Refresh remaining updates list cleanly.
+                                let preferred_game_version = mgr
+                                    .get_instance(&instance_id)
+                                    .ok()
+                                    .and_then(|meta| meta.game_version);
+                                if let Ok(remaining) = check_instance_updates(
+                                    &client,
+                                    &inst_dir,
+                                    preferred_game_version.as_deref(),
+                                )
+                                .await
+                                {
+                                    Self::emit(
+                                        tx,
+                                        ctx,
+                                        WorkerEvent::CfUpdatesChecked {
+                                            instance_id: instance_id.clone(),
+                                            updates: remaining,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(err) => self.emit_cf_error(err, tx, ctx),
+                        }
+                    }
+                    Err(err) => self.emit_cf_error(err, tx, ctx),
+                }
+                self.emit_instance_content(&instance_id, tx, ctx);
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::ScanManualDownloads {
+                instance_id,
+                watch_dir,
+                pending,
+            } => {
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                match scan_folder_for_manual_matches(&watch_dir, &pending, &inst_dir) {
+                    Ok(matches) if !matches.is_empty() => {
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::ManualMatchesFound {
+                                instance_id: instance_id.clone(),
+                                matches,
+                            },
+                        );
+                        self.emit_instance_content(&instance_id, tx, ctx);
+                    }
+                    Ok(_) => {}
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+            }
+            WorkerCommand::ImportManualFile {
+                instance_id,
+                item,
+                picked_file,
+            } => {
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                match import_manual_file_for_item(&picked_file, &item, &inst_dir) {
+                    Ok(matched) => {
+                        Self::emit(
+                            tx,
+                            ctx,
+                            WorkerEvent::ManualMatchesFound {
+                                instance_id: instance_id.clone(),
+                                matches: vec![matched],
+                            },
+                        );
+                        self.emit_instance_content(&instance_id, tx, ctx);
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+            }
+            WorkerCommand::LoadInstanceIcon { .. } | WorkerCommand::CfFetchRemoteIcon { .. } => {}
         }
+    }
+
+    async fn ensure_cf_metadata(
+        &mut self,
+        client: &CurseForgeClient,
+        tx: &mpsc::UnboundedSender<WorkerEvent>,
+        ctx: &egui::Context,
+    ) -> hyxium_core::Result<u64> {
+        if let Some(gid) = self.cf_hytale_game_id {
+            return Ok(gid);
+        }
+        let gid = client.discover_hytale_game_id().await?;
+        self.cf_hytale_game_id = Some(gid);
+        if let Ok(cats) = client.list_categories(gid).await {
+            self.cf_categories = cats;
+        }
+        if let Ok(versions) = client.list_game_versions(gid).await {
+            self.cf_game_versions = versions;
+        }
+        Self::emit(
+            tx,
+            ctx,
+            WorkerEvent::CfMetadataLoaded {
+                game_id: gid,
+                categories: self.cf_categories.clone(),
+                game_versions: self.cf_game_versions.clone(),
+            },
+        );
+        Ok(gid)
+    }
+
+    fn emit_cf_error(
+        &self,
+        err: HyxiumError,
+        tx: &mpsc::UnboundedSender<WorkerEvent>,
+        ctx: &egui::Context,
+    ) {
+        if matches!(err, HyxiumError::CurseForgeKeyRejected) {
+            Self::emit(tx, ctx, WorkerEvent::CfKeyRejected);
+        }
+        Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
     }
 
     fn emit_instance_content(
@@ -803,7 +1363,11 @@ impl WorkerState {
 
 fn decode_icon_image(path: &PathBuf) -> Option<ColorImage> {
     let bytes = std::fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    decode_icon_bytes(&bytes)
+}
+
+fn decode_icon_bytes(bytes: &[u8]) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
     let resized = img.thumbnail(128, 128).to_rgba8();
     let (w, h) = resized.dimensions();
     Some(ColorImage::from_rgba_unmultiplied(

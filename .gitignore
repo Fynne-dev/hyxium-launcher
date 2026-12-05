@@ -33,5 +33,6 @@ desktop.ini
 # Local prompt / working notes / ad-hoc test dirs (never commit)
 Hyxium-Launcher-Prompt.md
 /$testRoot/
+/$p3/
 /HyxiumData/
 /FakeHytale/

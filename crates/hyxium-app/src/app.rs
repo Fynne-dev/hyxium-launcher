@@ -1,15 +1,22 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
     TextureHandle, TextureOptions, Vec2,
 };
 use hyxium_core::{
-    AppSettings, InstanceMeta, InstanceModsReport, LinkKind, LinkStatus, RecoveryReport, WorldInfo,
-    redact_home_path,
+    ApiKeySource, AppSettings, AvailableModUpdate, CURSEFORGE_CONSOLE_URL, InstanceMeta,
+    InstanceModsReport, LinkKind, LinkStatus, ManualDownloadItem, RecoveryReport, WorldInfo,
+    default_downloads_dir, redact_home_path,
 };
+use secrecy::SecretString;
 
+use crate::curseforge_ui::{
+    CfBrowseAction, CfBrowseState, KeySetupAction, ManualWindowAction, render_curseforge_browser,
+    render_key_setup_screen, render_manual_download_window, render_updates_banner,
+};
 use crate::icon::crystal_color_image;
 use crate::mods_ui::{ModsUiAction, render_mods_panel};
 use crate::theme::{
@@ -18,6 +25,8 @@ use crate::theme::{
 };
 use crate::worker::{BackgroundWorker, StateSnapshot, WorkerCommand, WorkerEvent};
 use crate::worlds_ui::{WorldsUiAction, render_worlds_panel};
+
+const INFO_BANNER_DURATION: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavSection {
@@ -34,11 +43,28 @@ enum InstanceTab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModsSubTab {
+    Installed,
+    BrowseCurseForge,
+}
+
+struct ManualDownloadState {
+    instance_id: String,
+    instance_name: String,
+    pending: Vec<ManualDownloadItem>,
+    completed_names: Vec<String>,
+    watch_enabled: bool,
+    watch_dir: PathBuf,
+    last_scan: Option<Instant>,
+}
+
 #[derive(Debug, Clone)]
 enum ModalDialog {
     CreateInstance {
         name: String,
         notes: String,
+        game_version: String,
         icon_src: Option<PathBuf>,
     },
     DuplicateInstance {
@@ -65,6 +91,7 @@ struct InstanceSettingsDraft {
     instance_id: String,
     name: String,
     notes: String,
+    game_version: String,
     new_icon_src: Option<PathBuf>,
     clear_icon: bool,
 }
@@ -81,6 +108,7 @@ pub struct HyxiumApp {
     instances: Vec<InstanceMeta>,
     link_status: Option<LinkStatus>,
     hytale_running: Option<String>,
+    curseforge_key_source: ApiKeySource,
 
     // Settings form drafts
     settings_hytale_dir_input: String,
@@ -88,21 +116,33 @@ pub struct HyxiumApp {
     settings_share_url_input: String,
     settings_dirty: bool,
     show_diagnostics: bool,
+    settings_editing_cf_key: bool,
+    cf_key_input: String,
+    cf_key_test_feedback: Option<(bool, String)>,
+    cf_key_rejected: bool,
+    cf_setup_skipped: bool,
 
-    // Instance editing draft & Phase 2 mod/world state
+    // Instance editing draft & Phase 2/3 mod/world/CurseForge state
     instance_draft: Option<InstanceSettingsDraft>,
     search_query: String,
     mods_section_instance_id: Option<String>,
+    mods_sub_tab: ModsSubTab,
     instance_mods: HashMap<String, InstanceModsReport>,
     instance_worlds: HashMap<String, Vec<WorldInfo>>,
+    instance_updates: HashMap<String, Vec<AvailableModUpdate>>,
     mods_filter: String,
     worlds_filter: String,
     selected_world: Option<String>,
+    cf_browse: CfBrowseState,
+    cf_metadata_requested: bool,
+    cf_remote_icons: HashMap<u64, TextureHandle>,
+    cf_requested_icons: HashSet<u64>,
+    manual_download: Option<ManualDownloadState>,
 
     // Banners, busy state & dialogs
     busy_label: Option<String>,
     busy_progress: Option<f32>,
-    info_banner: Option<String>,
+    info_banner: Option<(String, Instant)>,
     error_banner: Option<String>,
     recovery_banner: Option<RecoveryReport>,
     modal: Option<ModalDialog>,
@@ -147,19 +187,32 @@ impl HyxiumApp {
             instances: Vec::new(),
             link_status: None,
             hytale_running: None,
+            curseforge_key_source: ApiKeySource::None,
             settings_hytale_dir_input: String::new(),
             settings_launcher_path_input: String::new(),
             settings_share_url_input: "http://127.0.0.1:8080".to_owned(),
             settings_dirty: false,
             show_diagnostics: false,
+            settings_editing_cf_key: false,
+            cf_key_input: String::new(),
+            cf_key_test_feedback: None,
+            cf_key_rejected: false,
+            cf_setup_skipped: false,
             instance_draft: None,
             search_query: String::new(),
             mods_section_instance_id: None,
+            mods_sub_tab: ModsSubTab::Installed,
             instance_mods: HashMap::new(),
             instance_worlds: HashMap::new(),
+            instance_updates: HashMap::new(),
             mods_filter: String::new(),
             worlds_filter: String::new(),
             selected_world: None,
+            cf_browse: CfBrowseState::default(),
+            cf_metadata_requested: false,
+            cf_remote_icons: HashMap::new(),
+            cf_requested_icons: HashSet::new(),
+            manual_download: None,
             busy_label: Some("Starting Hyxium Launcher...".to_owned()),
             busy_progress: None,
             info_banner: None,
@@ -190,7 +243,7 @@ impl HyxiumApp {
                     self.recovery_banner = Some(report);
                 }
                 WorkerEvent::InfoBanner(msg) => {
-                    self.info_banner = Some(msg);
+                    self.set_info_banner(msg);
                     self.error_banner = None;
                 }
                 WorkerEvent::ErrorBanner(msg) => {
@@ -212,8 +265,106 @@ impl HyxiumApp {
                     self.instance_mods.insert(instance_id.clone(), mods);
                     self.instance_worlds.insert(instance_id, worlds);
                 }
+                WorkerEvent::KeyTestResult { ok, message } => {
+                    self.cf_key_test_feedback = Some((ok, message));
+                    if ok {
+                        self.cf_key_rejected = false;
+                    }
+                }
+                WorkerEvent::CfKeyRejected => {
+                    self.cf_key_rejected = true;
+                    self.cf_setup_skipped = false;
+                }
+                WorkerEvent::CfMetadataLoaded {
+                    game_id,
+                    categories,
+                    game_versions,
+                } => {
+                    self.cf_browse.game_id = Some(game_id);
+                    self.cf_browse.categories = categories;
+                    self.cf_browse.game_versions = game_versions;
+                }
+                WorkerEvent::CfSearchCompleted(result) => {
+                    self.cf_key_rejected = false;
+                    self.cf_browse.has_searched = true;
+                    self.cf_browse.pagination = result.pagination;
+                    // Queue in-memory async icon downloads (never written to disk).
+                    for cf_mod in &result.mods {
+                        if !self.cf_requested_icons.contains(&cf_mod.id)
+                            && let Some(url) = cf_mod.logo_url()
+                        {
+                            self.cf_requested_icons.insert(cf_mod.id);
+                            self.worker.send(WorkerCommand::CfFetchRemoteIcon {
+                                mod_id: cf_mod.id,
+                                url: url.to_owned(),
+                            });
+                        }
+                    }
+                    self.cf_browse.results = result.mods;
+                }
+                WorkerEvent::CfModDetailsLoaded {
+                    mod_id,
+                    description,
+                    files,
+                } => {
+                    if self
+                        .cf_browse
+                        .selected_mod
+                        .as_ref()
+                        .is_some_and(|m| m.id == mod_id)
+                    {
+                        self.cf_browse.selected_mod_description = Some(description);
+                        self.cf_browse.selected_mod_files = files;
+                        self.cf_browse.loading_details = false;
+                    }
+                }
+                WorkerEvent::CfRemoteIconLoaded { mod_id, image } => {
+                    let tex = ctx.load_texture(
+                        format!("cf_remote_icon_{mod_id}"),
+                        image,
+                        TextureOptions::LINEAR,
+                    );
+                    self.cf_remote_icons.insert(mod_id, tex);
+                }
+                WorkerEvent::CfUpdatesChecked {
+                    instance_id,
+                    updates,
+                } => {
+                    self.instance_updates.insert(instance_id, updates);
+                }
+                WorkerEvent::ManualDownloadsNeeded { instance_id, items } => {
+                    self.open_manual_download_window(instance_id, items);
+                }
+                WorkerEvent::ManualMatchesFound {
+                    instance_id,
+                    matches,
+                } => {
+                    if let Some(ref mut md) = self.manual_download
+                        && md.instance_id == instance_id
+                    {
+                        for m in &matches {
+                            md.pending.retain(|p| {
+                                !(p.project_id == m.project_id && p.file_id == m.file_id)
+                            });
+                            md.completed_names.push(m.installed_file_name.clone());
+                        }
+                    }
+                    let names: Vec<String> = matches
+                        .iter()
+                        .map(|m| m.installed_file_name.clone())
+                        .collect();
+                    self.set_info_banner(format!(
+                        "Matched & installed {} manual download(s): {}",
+                        names.len(),
+                        names.join(", ")
+                    ));
+                }
             }
         }
+    }
+
+    fn set_info_banner(&mut self, msg: impl Into<String>) {
+        self.info_banner = Some((msg.into(), Instant::now()));
     }
 
     fn apply_snapshot(&mut self, snap: StateSnapshot, ctx: &egui::Context) {
@@ -222,6 +373,19 @@ impl HyxiumApp {
         self.instances = snap.instances;
         self.link_status = snap.link_status;
         self.hytale_running = snap.hytale_running;
+        self.curseforge_key_source = snap.curseforge_key_source;
+        if self.curseforge_key_source.has_key() {
+            self.cf_key_rejected = false;
+            if !self.cf_metadata_requested && self.cf_browse.game_versions.is_empty() {
+                self.cf_metadata_requested = true;
+                self.worker.send(WorkerCommand::CfLoadMetadata);
+            }
+        } else {
+            self.cf_metadata_requested = false;
+            self.cf_browse.game_versions.clear();
+            self.cf_browse.categories.clear();
+            self.cf_browse.game_id = None;
+        }
 
         if !self.settings_dirty {
             self.settings_hytale_dir_input = self
@@ -306,6 +470,7 @@ impl HyxiumApp {
             instance_id: inst.id.clone(),
             name: inst.name.clone(),
             notes: inst.notes.clone(),
+            game_version: inst.game_version.clone().unwrap_or_default(),
             new_icon_src: None,
             clear_icon: false,
         });
@@ -555,12 +720,113 @@ impl eframe::App for HyxiumApp {
         // Drag-and-drop overlay & file installation
         self.handle_drag_and_drop(&ctx);
 
+        // Manual download window (and opt-in Downloads folder watcher strictly while open)
+        self.render_manual_download_overlay(&ctx);
+
         // Active modal dialog (if any)
         self.render_modal(&ctx);
     }
 }
 
 impl HyxiumApp {
+    fn open_manual_download_window(&mut self, instance_id: String, items: Vec<ManualDownloadItem>) {
+        let instance_name = self
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| instance_id.clone());
+
+        if let Some(ref mut existing) = self.manual_download
+            && existing.instance_id == instance_id
+        {
+            for item in items {
+                if !existing
+                    .pending
+                    .iter()
+                    .any(|p| p.project_id == item.project_id && p.file_id == item.file_id)
+                {
+                    existing.pending.push(item);
+                }
+            }
+            return;
+        }
+
+        let watch_dir = default_downloads_dir().unwrap_or_else(|| self.app_data_dir.clone());
+        self.manual_download = Some(ManualDownloadState {
+            instance_id,
+            instance_name,
+            pending: items,
+            completed_names: Vec::new(),
+            watch_enabled: false,
+            watch_dir,
+            last_scan: None,
+        });
+    }
+
+    fn render_manual_download_overlay(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.manual_download.take() else {
+            return;
+        };
+
+        // Opt-in Downloads folder watcher runs ONLY while this window is open & checked.
+        if state.watch_enabled && !state.pending.is_empty() && !self.is_busy() {
+            let should_scan = state
+                .last_scan
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            if should_scan {
+                state.last_scan = Some(Instant::now());
+                self.worker.send(WorkerCommand::ScanManualDownloads {
+                    instance_id: state.instance_id.clone(),
+                    watch_dir: state.watch_dir.clone(),
+                    pending: state.pending.clone(),
+                });
+            }
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+
+        let action = render_manual_download_window(
+            ctx,
+            &state.instance_name,
+            &state.pending,
+            &state.completed_names,
+            &mut state.watch_enabled,
+            &state.watch_dir,
+            self.is_busy(),
+        );
+
+        let mut keep_open = true;
+        if let Some(act) = action {
+            match act {
+                ManualWindowAction::ScanNow => {
+                    state.last_scan = Some(Instant::now());
+                    self.worker.send(WorkerCommand::ScanManualDownloads {
+                        instance_id: state.instance_id.clone(),
+                        watch_dir: state.watch_dir.clone(),
+                        pending: state.pending.clone(),
+                    });
+                }
+                ManualWindowAction::PickFileForItem { item, picked } => {
+                    self.worker.send(WorkerCommand::ImportManualFile {
+                        instance_id: state.instance_id.clone(),
+                        item,
+                        picked_file: picked,
+                    });
+                }
+                ManualWindowAction::ChangeWatchDir(dir) => {
+                    state.watch_dir = dir;
+                    state.last_scan = None;
+                }
+                ManualWindowAction::Close => {
+                    keep_open = false;
+                }
+            }
+        }
+
+        if keep_open {
+            self.manual_download = Some(state);
+        }
+    }
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         // Reserve the compact status footer at the bottom of the sidebar first so it sizes
         // strictly to its content without stretching.
@@ -740,23 +1006,30 @@ impl HyxiumApp {
             ui.add_space(10.0);
         }
 
-        if let Some(msg) = self.info_banner.clone() {
-            Frame::new()
-                .fill(Color32::from_rgb(20, 44, 34))
-                .stroke(Stroke::new(1.0, ACCENT_PLAY))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(msg).color(Color32::WHITE));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Dismiss").clicked() {
-                                self.info_banner = None;
-                            }
+        if let Some((msg, shown_at)) = self.info_banner.clone() {
+            let elapsed = shown_at.elapsed();
+            if elapsed >= INFO_BANNER_DURATION {
+                self.info_banner = None;
+            } else {
+                ui.ctx()
+                    .request_repaint_after(INFO_BANNER_DURATION.saturating_sub(elapsed));
+                Frame::new()
+                    .fill(Color32::from_rgb(20, 44, 34))
+                    .stroke(Stroke::new(1.0, ACCENT_PLAY))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(msg).color(Color32::WHITE));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Dismiss").clicked() {
+                                    self.info_banner = None;
+                                }
+                            });
                         });
                     });
-                });
-            ui.add_space(10.0);
+                ui.add_space(10.0);
+            }
         }
     }
 
@@ -791,6 +1064,12 @@ impl HyxiumApp {
                     self.modal = Some(ModalDialog::CreateInstance {
                         name: String::new(),
                         notes: String::new(),
+                        game_version: self
+                            .cf_browse
+                            .game_versions
+                            .first()
+                            .cloned()
+                            .unwrap_or_default(),
                         icon_src: None,
                     });
                 }
@@ -976,7 +1255,11 @@ impl HyxiumApp {
                                 }
                                 None => "Never played".to_owned(),
                             };
-                            ui.label(RichText::new(played_str).size(11.5).color(TEXT_MUTED));
+                            let subtitle = match inst.game_version.as_deref() {
+                                Some(ver) => format!("v{ver}  •  {played_str}"),
+                                None => played_str,
+                            };
+                            ui.label(RichText::new(subtitle).size(11.5).color(TEXT_MUTED));
                         });
                     });
 
@@ -1133,6 +1416,20 @@ impl HyxiumApp {
             if is_active {
                 ui.label(RichText::new("ACTIVE").color(ACCENT_PLAY).strong());
             }
+            if let Some(ref ver) = inst.game_version {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(138, 108, 255, 34))
+                    .stroke(Stroke::new(1.0, ACCENT_CRYSTAL))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Hytale {ver}"))
+                                .size(11.5)
+                                .color(Color32::WHITE),
+                        );
+                    });
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let share_btn = Button::new("Share").min_size(Vec2::new(82.0, 32.0));
@@ -1190,6 +1487,64 @@ impl HyxiumApp {
 
         match self.instance_tab {
             InstanceTab::Mods => {
+                // Quick CurseForge actions for this instance
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !is_busy,
+                            Button::new(
+                                RichText::new("Browse CurseForge")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_CRYSTAL),
+                        )
+                        .clicked()
+                    {
+                        self.mods_section_instance_id = Some(inst.id.clone());
+                        self.mods_sub_tab = ModsSubTab::BrowseCurseForge;
+                        self.section = NavSection::Mods;
+                        self.selected_instance_id = None;
+                        let changed = self.sync_cf_game_version_for_instance(&inst.id);
+                        if changed {
+                            self.cf_browse.selected_mod = None;
+                            self.send_cf_search_if_ready(0);
+                        } else {
+                            self.trigger_initial_cf_search_if_ready();
+                        }
+                    }
+
+                    if ui
+                        .add_enabled(
+                            !is_busy && self.curseforge_key_source.has_key(),
+                            Button::new("Check Updates"),
+                        )
+                        .clicked()
+                    {
+                        self.worker.send(WorkerCommand::CfCheckUpdates {
+                            instance_id: inst.id.clone(),
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+
+                if let Some(updates) = self.instance_updates.get(&inst.id).cloned()
+                    && let Some(to_apply) =
+                        render_updates_banner(ui, &updates, is_busy, blocked_for_this_instance)
+                {
+                    self.worker.send(WorkerCommand::CfApplyUpdates {
+                        instance_id: inst.id.clone(),
+                        updates: to_apply,
+                    });
+                }
+                if self
+                    .instance_updates
+                    .get(&inst.id)
+                    .is_some_and(|u| !u.is_empty())
+                {
+                    ui.add_space(8.0);
+                }
+
                 let report = self.instance_mods.get(&inst.id);
                 if let Some(action) = render_mods_panel(
                     ui,
@@ -1222,6 +1577,38 @@ impl HyxiumApp {
         }
     }
 
+    fn sync_cf_game_version_for_instance(&mut self, instance_id: &str) -> bool {
+        let target_ver = self
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .and_then(|i| i.game_version.clone());
+        if self.cf_browse.selected_game_version != target_ver {
+            self.cf_browse.selected_game_version = target_ver;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_cf_search_if_ready(&mut self, index: u32) {
+        if self.curseforge_key_source.has_key() && !self.cf_key_rejected && !self.is_busy() {
+            self.worker.send(WorkerCommand::CfInitAndSearch {
+                search_text: self.cf_browse.search_text.clone(),
+                category_id: self.cf_browse.selected_category_id,
+                game_version: self.cf_browse.selected_game_version.clone(),
+                sort_field: self.cf_browse.sort_field,
+                index,
+            });
+        }
+    }
+
+    fn trigger_initial_cf_search_if_ready(&mut self) {
+        if !self.cf_browse.has_searched {
+            self.send_cf_search_if_ready(0);
+        }
+    }
+
     fn render_mods_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -1233,7 +1620,7 @@ impl HyxiumApp {
                 );
                 ui.label(
                     RichText::new(
-                        "Manage local .jar/.zip mods per instance. CurseForge search and one-click installs arrive in Phase 3.",
+                        "Manage installed .jar/.zip mods, browse CurseForge, and check for updates.",
                     )
                     .size(12.5)
                     .color(TEXT_MUTED),
@@ -1241,7 +1628,7 @@ impl HyxiumApp {
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         if self.instances.is_empty() {
             Frame::new()
@@ -1272,6 +1659,7 @@ impl HyxiumApp {
                 .or_else(|| self.instances.first().map(|i| i.id.clone()));
             self.mods_section_instance_id = default_id.clone();
             if let Some(id) = default_id {
+                self.sync_cf_game_version_for_instance(&id);
                 self.worker
                     .send(WorkerCommand::LoadInstanceContent { instance_id: id });
             }
@@ -1282,23 +1670,77 @@ impl HyxiumApp {
         };
         let prev_id = chosen_id.clone();
 
+        // Sub-tabs + Target Instance selector
         ui.horizontal(|ui| {
+            for (tab, label) in [
+                (ModsSubTab::Installed, "Installed Mods"),
+                (ModsSubTab::BrowseCurseForge, "Browse CurseForge"),
+            ] {
+                let selected = self.mods_sub_tab == tab;
+                let btn = Button::new(RichText::new(label).color(if selected {
+                    Color32::WHITE
+                } else {
+                    TEXT_MUTED
+                }))
+                .fill(if selected {
+                    Color32::from_rgba_unmultiplied(138, 108, 255, 50)
+                } else {
+                    BG_CARD
+                });
+                if ui.add(btn).clicked() {
+                    self.mods_sub_tab = tab;
+                    if tab == ModsSubTab::BrowseCurseForge {
+                        let changed = self.sync_cf_game_version_for_instance(&chosen_id);
+                        if changed {
+                            self.cf_browse.selected_mod = None;
+                            self.send_cf_search_if_ready(0);
+                        } else {
+                            self.trigger_initial_cf_search_if_ready();
+                        }
+                    }
+                }
+            }
+
+            ui.add_space(16.0);
             ui.label(RichText::new("Target Instance:").strong());
             let current_name = self
                 .instances
                 .iter()
                 .find(|i| i.id == chosen_id)
-                .map(|i| i.name.as_str())
-                .unwrap_or("Select instance");
+                .map(|i| match i.game_version.as_deref() {
+                    Some(v) => format!("{} (v{v})", i.name),
+                    None => i.name.clone(),
+                })
+                .unwrap_or_else(|| "Select instance".to_owned());
 
             egui::ComboBox::from_id_salt("mods_section_instance_picker")
                 .selected_text(current_name)
                 .width(240.0)
                 .show_ui(ui, |ui| {
                     for inst in &self.instances {
-                        ui.selectable_value(&mut chosen_id, inst.id.clone(), &inst.name);
+                        let label = match inst.game_version.as_deref() {
+                            Some(v) => format!("{} (v{v})", inst.name),
+                            None => inst.name.clone(),
+                        };
+                        ui.selectable_value(&mut chosen_id, inst.id.clone(), label);
                     }
                 });
+
+            if self.mods_sub_tab == ModsSubTab::Installed {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.is_busy() && self.curseforge_key_source.has_key(),
+                            Button::new("Check Updates"),
+                        )
+                        .clicked()
+                    {
+                        self.worker.send(WorkerCommand::CfCheckUpdates {
+                            instance_id: chosen_id.clone(),
+                        });
+                    }
+                });
+            }
         });
 
         if chosen_id != prev_id {
@@ -1306,27 +1748,168 @@ impl HyxiumApp {
             self.worker.send(WorkerCommand::LoadInstanceContent {
                 instance_id: chosen_id.clone(),
             });
+            let changed = self.sync_cf_game_version_for_instance(&chosen_id);
+            if self.mods_sub_tab == ModsSubTab::BrowseCurseForge && changed {
+                self.cf_browse.selected_mod = None;
+                self.send_cf_search_if_ready(0);
+            }
         } else if !self.instance_mods.contains_key(&chosen_id) {
             self.worker.send(WorkerCommand::LoadInstanceContent {
                 instance_id: chosen_id.clone(),
             });
         }
 
+        ui.separator();
         ui.add_space(10.0);
 
         let is_active = self.settings.active_instance_id.as_deref() == Some(chosen_id.as_str());
         let blocked_for_this_instance = is_active && self.hytale_running.is_some();
         let is_busy = self.is_busy();
-        let report = self.instance_mods.get(&chosen_id);
 
-        if let Some(action) = render_mods_panel(
-            ui,
-            report,
-            &mut self.mods_filter,
-            is_busy,
-            blocked_for_this_instance,
-        ) {
-            self.handle_mods_ui_action(&chosen_id, action);
+        match self.mods_sub_tab {
+            ModsSubTab::Installed => {
+                if let Some(updates) = self.instance_updates.get(&chosen_id).cloned()
+                    && let Some(to_apply) =
+                        render_updates_banner(ui, &updates, is_busy, blocked_for_this_instance)
+                {
+                    self.worker.send(WorkerCommand::CfApplyUpdates {
+                        instance_id: chosen_id.clone(),
+                        updates: to_apply,
+                    });
+                }
+                if self
+                    .instance_updates
+                    .get(&chosen_id)
+                    .is_some_and(|u| !u.is_empty())
+                {
+                    ui.add_space(8.0);
+                }
+
+                let report = self.instance_mods.get(&chosen_id);
+                if let Some(action) = render_mods_panel(
+                    ui,
+                    report,
+                    &mut self.mods_filter,
+                    is_busy,
+                    blocked_for_this_instance,
+                ) {
+                    self.handle_mods_ui_action(&chosen_id, action);
+                }
+            }
+            ModsSubTab::BrowseCurseForge => {
+                let needs_key_setup = (!self.curseforge_key_source.has_key()
+                    || self.cf_key_rejected)
+                    && !self.cf_setup_skipped;
+
+                if needs_key_setup {
+                    if let Some(act) = render_key_setup_screen(
+                        ui,
+                        &mut self.cf_key_input,
+                        self.cf_key_rejected,
+                        self.cf_key_test_feedback.as_ref(),
+                        is_busy,
+                    ) {
+                        self.handle_key_setup_action(act);
+                    }
+                    return;
+                }
+
+                if !self.curseforge_key_source.has_key() {
+                    Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0, ACCENT_WARNING))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("No CurseForge API key configured.")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "You can continue using local mods, instances, and .zip packs, or configure a CurseForge API key to browse and install mods here.",
+                                )
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(8.0);
+                            if ui.button("Set Up CurseForge API Key").clicked() {
+                                self.cf_setup_skipped = false;
+                            }
+                        });
+                    return;
+                }
+
+                if let Some(act) = render_curseforge_browser(
+                    ui,
+                    &mut self.cf_browse,
+                    &self.cf_remote_icons,
+                    is_busy,
+                    blocked_for_this_instance,
+                ) {
+                    match act {
+                        CfBrowseAction::Search { index } => {
+                            self.send_cf_search_if_ready(index);
+                        }
+                        CfBrowseAction::SelectMod(cf_mod) => {
+                            let mod_id = cf_mod.id;
+                            self.cf_browse.selected_mod = Some(cf_mod);
+                            self.cf_browse.selected_mod_description = None;
+                            self.cf_browse.selected_mod_files.clear();
+                            self.cf_browse.loading_details = true;
+                            self.worker.send(WorkerCommand::CfLoadModDetails { mod_id });
+                        }
+                        CfBrowseAction::CloseDetails => {
+                            self.cf_browse.selected_mod = None;
+                            self.cf_browse.selected_mod_description = None;
+                            self.cf_browse.selected_mod_files.clear();
+                            self.cf_browse.loading_details = false;
+                        }
+                        CfBrowseAction::InstallMod {
+                            project_id,
+                            file_id,
+                        } => {
+                            self.worker.send(WorkerCommand::CfInstallMod {
+                                instance_id: chosen_id.clone(),
+                                project_id,
+                                file_id,
+                            });
+                        }
+                        CfBrowseAction::OpenOnCurseForge(url) => {
+                            let _ = open::that(url);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_key_setup_action(&mut self, action: KeySetupAction) {
+        match action {
+            KeySetupAction::TestKey => {
+                self.cf_key_test_feedback = None;
+                let secret = SecretString::from(self.cf_key_input.trim().to_owned());
+                self.worker
+                    .send(WorkerCommand::TestCurseForgeKey { key: secret });
+            }
+            KeySetupAction::SaveKey => {
+                let secret = SecretString::from(self.cf_key_input.trim().to_owned());
+                self.cf_key_input.clear();
+                self.cf_key_test_feedback = None;
+                self.cf_key_rejected = false;
+                self.cf_setup_skipped = false;
+                self.settings_editing_cf_key = false;
+                self.cf_metadata_requested = false;
+                self.worker
+                    .send(WorkerCommand::SaveCurseForgeKey { key: secret });
+            }
+            KeySetupAction::Skip => {
+                self.cf_key_input.clear();
+                self.cf_key_test_feedback = None;
+                self.cf_setup_skipped = true;
+            }
         }
     }
 
@@ -1346,6 +1929,7 @@ impl HyxiumApp {
                 instance_id: inst.id.clone(),
                 name: inst.name.clone(),
                 notes: inst.notes.clone(),
+                game_version: inst.game_version.clone().unwrap_or_default(),
                 new_icon_src: None,
                 clear_icon: false,
             });
@@ -1354,6 +1938,7 @@ impl HyxiumApp {
         let mut save_clicked = false;
         let mut pick_icon_clicked = false;
         let is_busy = self.is_busy();
+        let known_versions = self.cf_browse.game_versions.clone();
 
         if let Some(ref mut draft) = self.instance_draft {
             Frame::new()
@@ -1368,6 +1953,15 @@ impl HyxiumApp {
 
                     ui.label("Name");
                     ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(360.0));
+                    ui.add_space(8.0);
+
+                    ui.label("Hytale Game Version (used to auto-filter CurseForge mods)");
+                    render_game_version_picker(
+                        ui,
+                        "instance_settings_game_version",
+                        &mut draft.game_version,
+                        &known_versions,
+                    );
                     ui.add_space(8.0);
 
                     ui.label("Notes");
@@ -1420,6 +2014,7 @@ impl HyxiumApp {
                 id: draft.instance_id.clone(),
                 name: draft.name.clone(),
                 notes: draft.notes.clone(),
+                game_version: non_empty_string(&draft.game_version),
                 icon_src: draft.new_icon_src.clone(),
                 clear_icon: draft.clear_icon,
             });
@@ -1568,6 +2163,105 @@ impl HyxiumApp {
 
             ui.add_space(14.0);
 
+            // CurseForge API Key card (stored ONLY in OS keyring, never displayed)
+            Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().min(720.0));
+                    ui.label(RichText::new("CurseForge API Key").size(16.0).strong());
+                    ui.add_space(6.0);
+
+                    let status_color = match self.curseforge_key_source {
+                        ApiKeySource::UserKeyring | ApiKeySource::BuiltIn => ACCENT_PLAY,
+                        ApiKeySource::None => TEXT_MUTED,
+                    };
+                    ui.label(
+                        RichText::new(self.curseforge_key_source.label())
+                            .strong()
+                            .color(status_color),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Stored only in your OS credential store. Never saved to config files, logs, or shared modpacks. User key overrides any built-in release key.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+
+                    if !self.settings_editing_cf_key {
+                        ui.horizontal(|ui| {
+                            let label = match self.curseforge_key_source {
+                                ApiKeySource::UserKeyring => "Replace",
+                                ApiKeySource::BuiltIn | ApiKeySource::None => "Add Key",
+                            };
+                            if ui.button(label).clicked() {
+                                self.settings_editing_cf_key = true;
+                                self.cf_key_input.clear();
+                                self.cf_key_test_feedback = None;
+                            }
+                            if self.curseforge_key_source == ApiKeySource::UserKeyring
+                                && ui
+                                    .add_enabled(
+                                        !self.is_busy(),
+                                        Button::new(RichText::new("Remove").color(ACCENT_DANGER)),
+                                    )
+                                    .clicked()
+                            {
+                                self.worker.send(WorkerCommand::RemoveCurseForgeKey);
+                            }
+                            if ui.button("Get a key at console.curseforge.com ↗").clicked() {
+                                let _ = open::that(CURSEFORGE_CONSOLE_URL);
+                            }
+                        });
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cf_key_input)
+                                .password(true)
+                                .hint_text("Paste CurseForge API key (hidden)...")
+                                .desired_width(440.0),
+                        );
+                        if let Some((ok, ref msg)) = self.cf_key_test_feedback {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(msg).color(if ok {
+                                ACCENT_PLAY
+                            } else {
+                                ACCENT_DANGER
+                            }));
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let has_input = !self.cf_key_input.trim().is_empty();
+                            if ui
+                                .add_enabled(!self.is_busy() && has_input, Button::new("Test"))
+                                .clicked()
+                            {
+                                self.handle_key_setup_action(KeySetupAction::TestKey);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.is_busy() && has_input,
+                                    Button::new(RichText::new("Save").strong().color(Color32::WHITE))
+                                        .fill(ACCENT_PLAY),
+                                )
+                                .clicked()
+                            {
+                                self.handle_key_setup_action(KeySetupAction::SaveKey);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.cf_key_input.clear();
+                                self.cf_key_test_feedback = None;
+                                self.settings_editing_cf_key = false;
+                            }
+                        });
+                    }
+                });
+
+            ui.add_space(14.0);
+
             // Safety & Restore card
             Frame::new()
                 .fill(BG_CARD)
@@ -1637,8 +2331,7 @@ impl HyxiumApp {
                         ui.add_space(6.0);
                         if ui.button("Copy Redacted Diagnostics").clicked() {
                             ui.ctx().copy_text(diag);
-                            self.info_banner =
-                                Some("Copied redacted diagnostics to clipboard.".to_owned());
+                            self.set_info_banner("Copied redacted diagnostics to clipboard.");
                         }
                     }
                 });
@@ -1669,10 +2362,13 @@ impl HyxiumApp {
         };
         let mut keep_open = true;
 
+        let known_versions = self.cf_browse.game_versions.clone();
+
         match &mut modal {
             ModalDialog::CreateInstance {
                 name,
                 notes,
+                game_version,
                 icon_src,
             } => {
                 egui::Window::new("Create New Instance")
@@ -1680,19 +2376,27 @@ impl HyxiumApp {
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
-                        ui.set_min_width(380.0);
+                        ui.set_min_width(400.0);
                         ui.label("Instance Name");
                         ui.add(
                             egui::TextEdit::singleline(name)
                                 .hint_text("e.g. Skyblock Co-op")
-                                .desired_width(360.0),
+                                .desired_width(380.0),
+                        );
+                        ui.add_space(8.0);
+                        ui.label("Hytale Game Version (optional — auto-filters CurseForge mods)");
+                        render_game_version_picker(
+                            ui,
+                            "create_instance_game_version",
+                            game_version,
+                            &known_versions,
                         );
                         ui.add_space(8.0);
                         ui.label("Notes (optional)");
                         ui.add(
                             egui::TextEdit::multiline(notes)
                                 .desired_rows(3)
-                                .desired_width(360.0),
+                                .desired_width(380.0),
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -1727,6 +2431,7 @@ impl HyxiumApp {
                                 self.worker.send(WorkerCommand::CreateInstance {
                                     name: name.clone(),
                                     notes: notes.clone(),
+                                    game_version: non_empty_string(game_version),
                                     icon_src: icon_src.clone(),
                                 });
                                 keep_open = false;
@@ -1904,6 +2609,61 @@ impl HyxiumApp {
             self.modal = Some(modal);
         }
     }
+}
+
+fn non_empty_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn render_game_version_picker(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut String,
+    known_versions: &[String],
+) {
+    ui.horizontal(|ui| {
+        if !known_versions.is_empty() {
+            let selected_label = if value.trim().is_empty() {
+                "Any / Not set"
+            } else {
+                value.trim()
+            };
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(selected_label)
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(value.trim().is_empty(), "Any / Not set")
+                        .clicked()
+                    {
+                        value.clear();
+                    }
+                    for ver in known_versions {
+                        if ui.selectable_label(value.trim() == ver, ver).clicked() {
+                            *value = ver.clone();
+                        }
+                    }
+                });
+        }
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .hint_text(if known_versions.is_empty() {
+                    "e.g. Early Access (optional)"
+                } else {
+                    "Or type custom version..."
+                })
+                .desired_width(if known_versions.is_empty() {
+                    360.0
+                } else {
+                    195.0
+                }),
+        );
+    });
 }
 
 fn non_empty_path(raw: &str) -> Option<PathBuf> {

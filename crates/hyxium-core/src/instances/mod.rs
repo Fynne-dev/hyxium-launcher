@@ -33,6 +33,9 @@ pub struct InstanceMeta {
     pub name: String,
     #[serde(default)]
     pub notes: String,
+    /// Optional Hytale game version targeted by this instance (e.g. `"0.6"`, `"Early Access"`).
+    #[serde(default)]
+    pub game_version: Option<String>,
     /// Optional filename of a custom icon copied into the instance directory.
     #[serde(default)]
     pub icon_file: Option<String>,
@@ -294,6 +297,7 @@ impl<P: PlatformOps> InstanceManager<P> {
         &self,
         name: &str,
         notes: &str,
+        game_version: Option<&str>,
         custom_icon_src: Option<&Path>,
     ) -> Result<InstanceMeta> {
         let trimmed = validate_display_name(name)?;
@@ -307,7 +311,7 @@ impl<P: PlatformOps> InstanceManager<P> {
 
         let id = self.allocate_unique_id(trimmed);
         let accent = DEFAULT_ACCENT_PALETTE[existing.len() % DEFAULT_ACCENT_PALETTE.len()];
-        self.create_instance_with_id(&id, trimmed, notes, accent, custom_icon_src)
+        self.create_instance_with_id(&id, trimmed, notes, game_version, accent, custom_icon_src)
     }
 
     fn create_instance_with_id(
@@ -315,6 +319,7 @@ impl<P: PlatformOps> InstanceManager<P> {
         id: &str,
         name: &str,
         notes: &str,
+        game_version: Option<&str>,
         accent_color: [u8; 3],
         custom_icon_src: Option<&Path>,
     ) -> Result<InstanceMeta> {
@@ -337,11 +342,17 @@ impl<P: PlatformOps> InstanceManager<P> {
             None => None,
         };
 
+        let cleaned_version = game_version
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+
         let now = Timestamp::now();
         let meta = InstanceMeta {
             id: id.to_owned(),
             name: name.to_owned(),
             notes: notes.to_owned(),
+            game_version: cleaned_version,
             icon_file,
             accent_color,
             created_at: now,
@@ -352,13 +363,14 @@ impl<P: PlatformOps> InstanceManager<P> {
         Ok(meta)
     }
 
-    /// Updates an instance's display name, notes, and optional custom icon.
+    /// Updates an instance's display name, notes, game version, and optional custom icon.
     /// The folder ID remains stable so active junctions do not break.
     pub fn update_instance(
         &self,
         id: &str,
         new_name: &str,
         notes: &str,
+        game_version: Option<&str>,
         custom_icon_src: Option<&Path>,
         clear_icon: bool,
     ) -> Result<InstanceMeta> {
@@ -393,6 +405,10 @@ impl<P: PlatformOps> InstanceManager<P> {
 
         meta.name = trimmed.to_owned();
         meta.notes = notes.to_owned();
+        meta.game_version = game_version
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
         meta.updated_at = Timestamp::now();
         write_json_atomic(&inst_dir.join(INSTANCE_META_FILE), &meta)?;
         Ok(meta)
@@ -422,6 +438,7 @@ impl<P: PlatformOps> InstanceManager<P> {
             &new_id,
             trimmed,
             &source_meta.notes,
+            source_meta.game_version.as_deref(),
             accent,
             source_icon_path.as_deref(),
         )?;
@@ -509,6 +526,7 @@ impl<P: PlatformOps> InstanceManager<P> {
                 "default",
                 "Default",
                 "Imported from your original Hytale UserData folder.",
+                None,
                 DEFAULT_ACCENT_PALETTE[0],
                 None,
             )?
@@ -1328,7 +1346,7 @@ mod tests {
         let mgr = InstanceManager::new(app_data, user_data.clone(), platform);
 
         mgr.first_run_import()?;
-        let skyblock = mgr.create_instance("Skyblock Pack", "Test notes", None)?;
+        let skyblock = mgr.create_instance("Skyblock Pack", "Test notes", Some("0.6"), None)?;
         fs::write(
             mgr.instance_mods_dir(&skyblock.id).join("skyblock.jar"),
             b"skyblock",
@@ -1373,7 +1391,7 @@ mod tests {
         let mgr = InstanceManager::new(app_data, user_data, platform.clone());
 
         mgr.first_run_import()?;
-        let other = mgr.create_instance("Adventure", "", None)?;
+        let other = mgr.create_instance("Adventure", "", None, None)?;
 
         platform.set_running(Some("HytaleClient"));
 
@@ -1402,7 +1420,7 @@ mod tests {
         let mgr = InstanceManager::new(app_data, user_data.clone(), platform);
 
         mgr.first_run_import()?;
-        let tech = mgr.create_instance("Tech Pack", "", None)?;
+        let tech = mgr.create_instance("Tech Pack", "", None, None)?;
         fs::write(mgr.instance_mods_dir(&tech.id).join("tech.jar"), b"tech").map_err(|source| {
             HyxiumError::Io {
                 context: "write tech mod".into(),
@@ -1487,7 +1505,7 @@ mod tests {
         let (_root, app_data, user_data, platform) = setup_fake_env()?;
         let mgr = InstanceManager::new(app_data, user_data, platform);
 
-        let inst = mgr.create_instance("Fresh", "", None)?;
+        let inst = mgr.create_instance("Fresh", "", None, None)?;
         let res = mgr.activate_instance(&inst.id, None);
         assert!(matches!(
             res,
@@ -1515,11 +1533,18 @@ mod tests {
                 .is_file()
         );
 
-        let renamed =
-            mgr.update_instance(&copy.id, "Co-op Pack", "Play with friends", None, false)?;
+        let renamed = mgr.update_instance(
+            &copy.id,
+            "Co-op Pack",
+            "Play with friends",
+            Some("Early Access"),
+            None,
+            false,
+        )?;
         assert_eq!(renamed.id, copy.id);
         assert_eq!(renamed.name, "Co-op Pack");
         assert_eq!(renamed.notes, "Play with friends");
+        assert_eq!(renamed.game_version.as_deref(), Some("Early Access"));
 
         let played = mgr.play_instance(&copy.id, Some("default"), &fake_launcher)?;
         assert!(played.last_played_at.is_some());
