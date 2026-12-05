@@ -12,11 +12,12 @@ use hyxium_core::{
     CfSearchResult, CfSortField, CurseForgeClient, ExportPlanRequest, ExportReview,
     ExportScanCandidates, FindingResolution, HyxiumError, InstanceManager, InstanceMeta,
     InstanceModsReport, KeyringSecretStore, LinkStatus, ManualDownloadItem, ManualMatchResult,
-    ModpackOrigin, ModpackPreview, ModpackUpdateDiff, NativePlatform, PlatformOps, RecoveryReport,
-    ShareClient, SharedPackInfo, WorldInfo, apply_modpack_update, build_share_server_zip_bytes,
-    curseforge_key_source, execute_zip_export, import_manual_file_for_item,
-    import_modpack_zip_with_share_code, normalize_share_code, prepare_export_review,
-    preview_modpack_update, preview_modpack_zip, redact_home_path, remove_user_curseforge_api_key,
+    ModpackOrigin, ModpackPreview, ModpackUpdateDiff, NativePlatform, PlatformOps,
+    PublishedPackRecord, RecoveryReport, ShareClient, SharedPackInfo, WorldInfo,
+    apply_modpack_update, build_share_server_zip_bytes, curseforge_key_source, execute_zip_export,
+    get_pack_owner_key, import_manual_file_for_item, import_modpack_zip_with_share_code,
+    normalize_share_code, prepare_export_review, preview_modpack_update, preview_modpack_zip,
+    redact_home_path, remove_pack_owner_key, remove_user_curseforge_api_key,
     resolve_curseforge_api_key, save_pack_owner_key, save_user_curseforge_api_key,
     scan_folder_for_manual_matches, scan_instance_for_export,
 };
@@ -155,6 +156,37 @@ pub enum WorkerCommand {
         keep: bool,
         is_public: bool,
     },
+    UpdatePublishedPack {
+        instance_id: String,
+        code: String,
+        review: Box<ExportReview>,
+        icon_src: Option<PathBuf>,
+        resolutions: HashMap<String, FindingResolution>,
+        keep: bool,
+        is_public: bool,
+    },
+    DeletePublishedPack {
+        instance_id: String,
+        code: String,
+    },
+    ListPublicPacks {
+        query: String,
+        game_version: Option<String>,
+        sort_by_downloads: bool,
+        offset: u32,
+    },
+    FetchPublicPackIcon {
+        code: String,
+    },
+    CheckSharedPackUpdates,
+    PreviewSharedPackUpdate {
+        instance_id: String,
+        code: String,
+    },
+    ReportSharedPack {
+        code: String,
+        reason: String,
+    },
     FetchShareCodePreview {
         code: String,
     },
@@ -183,6 +215,7 @@ pub struct StateSnapshot {
     pub settings: AppSettings,
     pub instances: Vec<InstanceMeta>,
     pub modpack_origins: HashMap<String, ModpackOrigin>,
+    pub published_packs: HashMap<String, PublishedPackRecord>,
     pub link_status: Option<LinkStatus>,
     pub hytale_running: Option<String>,
     pub curseforge_key_source: ApiKeySource,
@@ -245,6 +278,15 @@ pub enum WorkerEvent {
     ExportReviewReady(Box<ExportReview>),
     ExportCompleted,
     ShareCodeCreated(Box<SharedPackInfo>),
+    PublicPacksLoaded {
+        packs: Vec<SharedPackInfo>,
+        offset: u32,
+    },
+    PublicPackIconLoaded {
+        code: String,
+        image: ColorImage,
+    },
+    SharedPackUpdatesChecked(HashMap<String, SharedPackInfo>),
     ModpackPreviewReady {
         preview: Box<ModpackPreview>,
         share_code: Option<String>,
@@ -310,6 +352,22 @@ impl BackgroundWorker {
                                 {
                                     let _ =
                                         tx.send(WorkerEvent::CfRemoteIconLoaded { mod_id, image });
+                                    ctx.request_repaint();
+                                }
+                            });
+                        }
+                    }
+                    WorkerCommand::FetchPublicPackIcon { code } => {
+                        let share_url = state.settings.share_server_url.clone();
+                        if let Ok(client) = ShareClient::new(&share_url) {
+                            let tx = evt_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                if let Ok(bytes) = client.fetch_pack_icon(&code).await
+                                    && let Some(image) = decode_icon_bytes(&bytes)
+                                {
+                                    let _ =
+                                        tx.send(WorkerEvent::PublicPackIconLoaded { code, image });
                                     ctx.request_repaint();
                                 }
                             });
@@ -418,9 +476,14 @@ impl WorkerState {
         let mgr = self.manager_or_fallback();
         let instances = mgr.list_instances().unwrap_or_default();
         let mut modpack_origins = HashMap::new();
+        let mut published_packs = HashMap::new();
         for inst in &instances {
-            if let Ok(Some(origin)) = ModpackOrigin::load(&mgr.instance_dir(&inst.id)) {
+            let dir = mgr.instance_dir(&inst.id);
+            if let Ok(Some(origin)) = ModpackOrigin::load(&dir) {
                 modpack_origins.insert(inst.id.clone(), origin);
+            }
+            if let Ok(Some(pub_rec)) = PublishedPackRecord::load(&dir) {
+                published_packs.insert(inst.id.clone(), pub_rec);
             }
         }
         let link_status = if self
@@ -444,6 +507,7 @@ impl WorkerState {
                 settings: self.settings.clone(),
                 instances,
                 modpack_origins,
+                published_packs,
                 link_status,
                 hytale_running,
                 curseforge_key_source: key_source,
@@ -1480,11 +1544,23 @@ impl WorkerState {
                                 ) {
                                     warn!("Could not store owner key in keyring: {}", err);
                                 }
+                                let pub_rec = PublishedPackRecord {
+                                    code: created.pack.code.clone(),
+                                    pack_id: created.pack.pack_id.clone(),
+                                    version: created.pack.version.clone(),
+                                    is_public: created.pack.is_public,
+                                };
+                                let _ = pub_rec.save(&inst_dir);
+                                let action_verb = if created.pack.is_public {
+                                    "Published modpack"
+                                } else {
+                                    "Created share code"
+                                };
                                 Self::emit(
                                     tx,
                                     ctx,
                                     WorkerEvent::InfoBanner(format!(
-                                        "Created share code '{}' (owner key saved in OS credential store).",
+                                        "{action_verb} '{}' (owner key saved in OS credential store).",
                                         created.pack.code
                                     )),
                                 );
@@ -1493,6 +1569,7 @@ impl WorkerState {
                                     ctx,
                                     WorkerEvent::ShareCodeCreated(Box::new(created.pack)),
                                 );
+                                self.emit_snapshot(tx, ctx);
                             }
                             Err(err) => {
                                 Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
@@ -1746,7 +1823,303 @@ impl WorkerState {
                 self.emit_snapshot(tx, ctx);
                 Self::emit(tx, ctx, WorkerEvent::Idle);
             }
-            WorkerCommand::LoadInstanceIcon { .. } | WorkerCommand::CfFetchRemoteIcon { .. } => {}
+            WorkerCommand::UpdatePublishedPack {
+                instance_id,
+                code,
+                review,
+                icon_src,
+                resolutions,
+                keep,
+                is_public,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: format!("Publishing new version for '{code}'..."),
+                        progress: Some(0.55),
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                let share_url = self.settings.share_server_url.clone();
+                match get_pack_owner_key(&KeyringSecretStore, &code) {
+                    Ok(Some(owner_key)) => match build_share_server_zip_bytes(
+                        &inst_dir,
+                        &review,
+                        icon_src.as_deref(),
+                        &resolutions,
+                    ) {
+                        Ok(zip_bytes) => match ShareClient::new(&share_url) {
+                            Ok(client) => match client
+                                .update_pack(&code, &owner_key, zip_bytes, keep, is_public)
+                                .await
+                            {
+                                Ok(updated) => {
+                                    let pub_rec = PublishedPackRecord {
+                                        code: updated.code.clone(),
+                                        pack_id: updated.pack_id.clone(),
+                                        version: updated.version.clone(),
+                                        is_public: updated.is_public,
+                                    };
+                                    let _ = pub_rec.save(&inst_dir);
+                                    Self::emit(
+                                        tx,
+                                        ctx,
+                                        WorkerEvent::InfoBanner(format!(
+                                            "Published v{} for share code '{}'.",
+                                            updated.version, updated.code
+                                        )),
+                                    );
+                                    Self::emit(
+                                        tx,
+                                        ctx,
+                                        WorkerEvent::ShareCodeCreated(Box::new(updated)),
+                                    );
+                                    self.emit_snapshot(tx, ctx);
+                                }
+                                Err(err) => {
+                                    Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                                }
+                            },
+                            Err(err) => {
+                                Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                            }
+                        },
+                        Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                    },
+                    Ok(None) => Self::emit(
+                        tx,
+                        ctx,
+                        WorkerEvent::ErrorBanner(format!(
+                            "Owner key for '{code}' was not found in your OS credential store. Only the original publisher can update it."
+                        )),
+                    ),
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::DeletePublishedPack { instance_id, code } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: format!("Deleting published pack '{code}' from share server..."),
+                        progress: None,
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                let share_url = self.settings.share_server_url.clone();
+                match get_pack_owner_key(&KeyringSecretStore, &code) {
+                    Ok(Some(owner_key)) => match ShareClient::new(&share_url) {
+                        Ok(client) => match client.delete_pack(&code, &owner_key).await {
+                            Ok(()) => {
+                                let _ = remove_pack_owner_key(&KeyringSecretStore, &code);
+                                let _ = PublishedPackRecord::remove(&inst_dir);
+                                Self::emit(
+                                    tx,
+                                    ctx,
+                                    WorkerEvent::InfoBanner(format!(
+                                        "Deleted shared pack '{code}' from the share server."
+                                    )),
+                                );
+                                self.emit_snapshot(tx, ctx);
+                            }
+                            Err(err) => {
+                                Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                            }
+                        },
+                        Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                    },
+                    Ok(None) => Self::emit(
+                        tx,
+                        ctx,
+                        WorkerEvent::ErrorBanner(format!(
+                            "Owner key for '{code}' was not found in your OS credential store."
+                        )),
+                    ),
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::ListPublicPacks {
+                query,
+                game_version,
+                sort_by_downloads,
+                offset,
+            } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Loading public modpacks from share server...".to_owned(),
+                        progress: None,
+                    },
+                );
+                let share_url = self.settings.share_server_url.clone();
+                match ShareClient::new(&share_url) {
+                    Ok(client) => match client
+                        .list_public_packs(
+                            Some(&query),
+                            game_version.as_deref(),
+                            sort_by_downloads,
+                            20,
+                            offset,
+                        )
+                        .await
+                    {
+                        Ok(packs) => {
+                            Self::emit(tx, ctx, WorkerEvent::PublicPacksLoaded { packs, offset });
+                        }
+                        Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                    },
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::CheckSharedPackUpdates => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: "Checking share server for modpack updates...".to_owned(),
+                        progress: None,
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let share_url = self.settings.share_server_url.clone();
+                match ShareClient::new(&share_url) {
+                    Ok(client) => {
+                        let instances = mgr.list_instances().unwrap_or_default();
+                        let mut available = HashMap::new();
+                        let mut checked_any = false;
+                        for inst in instances {
+                            let dir = mgr.instance_dir(&inst.id);
+                            if let Ok(Some(origin)) = ModpackOrigin::load(&dir)
+                                && let Some(ref code) = origin.share_code
+                            {
+                                checked_any = true;
+                                if let Ok(remote) = client.get_pack_info(code).await
+                                    && remote.version != origin.installed_version
+                                {
+                                    available.insert(inst.id, remote);
+                                }
+                            }
+                        }
+                        let count = available.len();
+                        Self::emit(tx, ctx, WorkerEvent::SharedPackUpdatesChecked(available));
+                        if !checked_any {
+                            Self::emit(
+                                tx,
+                                ctx,
+                                WorkerEvent::InfoBanner(
+                                    "No instances imported via Share Code or Public Browser yet."
+                                        .to_owned(),
+                                ),
+                            );
+                        } else if count == 0 {
+                            Self::emit(
+                                tx,
+                                ctx,
+                                WorkerEvent::InfoBanner(
+                                    "All shared modpack instances are up to date.".to_owned(),
+                                ),
+                            );
+                        }
+                    }
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::PreviewSharedPackUpdate { instance_id, code } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: format!("Downloading update for '{code}' to compute diff..."),
+                        progress: Some(0.4),
+                    },
+                );
+                let mgr = self.manager_or_fallback();
+                let inst_dir = mgr.instance_dir(&instance_id);
+                let share_url = self.settings.share_server_url.clone();
+                match normalize_share_code(&code) {
+                    Ok(norm_code) => match ShareClient::new(&share_url) {
+                        Ok(client) => {
+                            let dest = self
+                                .app_data_dir
+                                .join("tmp")
+                                .join(format!("update-{norm_code}.zip"));
+                            match client.download_pack_zip(&norm_code, &dest).await {
+                                Ok(zip_path) => {
+                                    let has_key = curseforge_key_source(&KeyringSecretStore)
+                                        .map(|s| s.has_key())
+                                        .unwrap_or(false);
+                                    match preview_modpack_update(
+                                        &inst_dir,
+                                        &instance_id,
+                                        &zip_path,
+                                        has_key,
+                                    ) {
+                                        Ok(diff) => {
+                                            Self::emit(
+                                                tx,
+                                                ctx,
+                                                WorkerEvent::ModpackUpdateDiffReady(Box::new(diff)),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            Self::emit(
+                                                tx,
+                                                ctx,
+                                                WorkerEvent::ErrorBanner(err.to_string()),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string()));
+                                }
+                            }
+                        }
+                        Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                    },
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::ReportSharedPack { code, reason } => {
+                Self::emit(
+                    tx,
+                    ctx,
+                    WorkerEvent::Busy {
+                        label: format!("Submitting report for '{code}'..."),
+                        progress: None,
+                    },
+                );
+                let share_url = self.settings.share_server_url.clone();
+                match ShareClient::new(&share_url) {
+                    Ok(client) => match client.report_pack(&code, &reason).await {
+                        Ok(()) => {
+                            Self::emit(
+                                tx,
+                                ctx,
+                                WorkerEvent::InfoBanner(
+                                    "Report submitted. Thank you for helping keep the modpack browser safe."
+                                        .to_owned(),
+                                ),
+                            );
+                        }
+                        Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                    },
+                    Err(err) => Self::emit(tx, ctx, WorkerEvent::ErrorBanner(err.to_string())),
+                }
+                Self::emit(tx, ctx, WorkerEvent::Idle);
+            }
+            WorkerCommand::LoadInstanceIcon { .. }
+            | WorkerCommand::CfFetchRemoteIcon { .. }
+            | WorkerCommand::FetchPublicPackIcon { .. } => {}
         }
     }
 

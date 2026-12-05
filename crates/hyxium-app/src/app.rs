@@ -9,8 +9,8 @@ use egui::{
 use hyxium_core::{
     ApiKeySource, AppSettings, AvailableModUpdate, CURSEFORGE_CONSOLE_URL, InstanceMeta,
     InstanceModsReport, LinkKind, LinkStatus, ManualDownloadItem, ModpackOrigin, ModpackPreview,
-    ModpackUpdateDiff, RecoveryReport, SharedPackInfo, WorldInfo, default_downloads_dir,
-    redact_home_path,
+    ModpackUpdateDiff, PublishedPackRecord, RecoveryReport, SharedPackInfo, WorldInfo,
+    default_downloads_dir, redact_home_path,
 };
 use secrecy::SecretString;
 
@@ -20,8 +20,8 @@ use crate::curseforge_ui::{
 };
 use crate::icon::crystal_color_image;
 use crate::modpacks_ui::{
-    ExportMode, ExportWizardAction, ExportWizardState, ModpacksUiAction,
-    render_export_wizard_window, render_modpacks_section,
+    ExportMode, ExportWizardAction, ExportWizardState, ModpacksSubTab, ModpacksUiAction,
+    PublicBrowserState, render_export_wizard_window, render_modpacks_section,
 };
 use crate::mods_ui::{ModsUiAction, render_mods_panel};
 use crate::theme::{
@@ -95,6 +95,16 @@ enum ModalDialog {
     ShareCodeCreated {
         pack: Box<SharedPackInfo>,
     },
+    ReportPack {
+        code: String,
+        name: String,
+        reason: String,
+    },
+    ConfirmDeletePublished {
+        instance_id: String,
+        code: String,
+        name: String,
+    },
 }
 
 struct InstanceSettingsDraft {
@@ -117,6 +127,7 @@ pub struct HyxiumApp {
     settings: AppSettings,
     instances: Vec<InstanceMeta>,
     modpack_origins: HashMap<String, ModpackOrigin>,
+    published_packs: HashMap<String, PublishedPackRecord>,
     link_status: Option<LinkStatus>,
     hytale_running: Option<String>,
     curseforge_key_source: ApiKeySource,
@@ -150,8 +161,13 @@ pub struct HyxiumApp {
     cf_requested_icons: HashSet<u64>,
     manual_download: Option<ManualDownloadState>,
 
-    // Phase 4 & 5 Modpacks & Share Code state
+    // Phase 4–6 Modpacks, Share Codes & Public Browser state
     export_wizard: Option<ExportWizardState>,
+    modpacks_sub_tab: ModpacksSubTab,
+    public_browser: PublicBrowserState,
+    public_pack_icons: HashMap<String, TextureHandle>,
+    requested_public_icons: HashSet<String>,
+    available_pack_updates: HashMap<String, SharedPackInfo>,
     share_code_input: String,
     import_share_code: Option<String>,
     import_preview: Option<ModpackPreview>,
@@ -205,6 +221,7 @@ impl HyxiumApp {
             settings: AppSettings::default(),
             instances: Vec::new(),
             modpack_origins: HashMap::new(),
+            published_packs: HashMap::new(),
             link_status: None,
             hytale_running: None,
             curseforge_key_source: ApiKeySource::None,
@@ -234,6 +251,11 @@ impl HyxiumApp {
             cf_requested_icons: HashSet::new(),
             manual_download: None,
             export_wizard: None,
+            modpacks_sub_tab: ModpacksSubTab::PublicBrowser,
+            public_browser: PublicBrowserState::default(),
+            public_pack_icons: HashMap::new(),
+            requested_public_icons: HashSet::new(),
+            available_pack_updates: HashMap::new(),
             share_code_input: String::new(),
             import_share_code: None,
             import_preview: None,
@@ -402,7 +424,34 @@ impl HyxiumApp {
                 }
                 WorkerEvent::ShareCodeCreated(pack) => {
                     self.export_wizard = None;
+                    if pack.is_public {
+                        self.public_browser.has_loaded = false;
+                    }
                     self.modal = Some(ModalDialog::ShareCodeCreated { pack });
+                }
+                WorkerEvent::PublicPacksLoaded { packs, offset } => {
+                    for p in &packs {
+                        if p.has_icon && !self.requested_public_icons.contains(&p.code) {
+                            self.requested_public_icons.insert(p.code.clone());
+                            self.worker.send(WorkerCommand::FetchPublicPackIcon {
+                                code: p.code.clone(),
+                            });
+                        }
+                    }
+                    self.public_browser.packs = packs;
+                    self.public_browser.offset = offset;
+                    self.public_browser.has_loaded = true;
+                }
+                WorkerEvent::PublicPackIconLoaded { code, image } => {
+                    let tex = ctx.load_texture(
+                        format!("public_pack_icon_{code}"),
+                        image,
+                        TextureOptions::LINEAR,
+                    );
+                    self.public_pack_icons.insert(code, tex);
+                }
+                WorkerEvent::SharedPackUpdatesChecked(updates) => {
+                    self.available_pack_updates = updates;
                 }
                 WorkerEvent::ModpackPreviewReady {
                     preview,
@@ -412,6 +461,7 @@ impl HyxiumApp {
                     self.import_preview = Some(*preview);
                     self.import_share_code = share_code;
                     self.section = NavSection::Modpacks;
+                    self.modpacks_sub_tab = ModpacksSubTab::ImportAndUpdates;
                 }
                 WorkerEvent::ModpackImported => {
                     self.import_preview = None;
@@ -421,8 +471,12 @@ impl HyxiumApp {
                 }
                 WorkerEvent::ModpackUpdateDiffReady(diff) => {
                     self.update_diff = Some(*diff);
+                    self.modpacks_sub_tab = ModpacksSubTab::ImportAndUpdates;
                 }
                 WorkerEvent::ModpackUpdated => {
+                    if let Some(ref diff) = self.update_diff {
+                        self.available_pack_updates.remove(&diff.instance_id);
+                    }
                     self.update_diff = None;
                 }
             }
@@ -438,6 +492,7 @@ impl HyxiumApp {
         self.settings = snap.settings;
         self.instances = snap.instances;
         self.modpack_origins = snap.modpack_origins;
+        self.published_packs = snap.published_packs;
         self.link_status = snap.link_status;
         self.hytale_running = snap.hytale_running;
         self.curseforge_key_source = snap.curseforge_key_source;
@@ -849,8 +904,13 @@ impl HyxiumApp {
         let hytale_running = self.hytale_running.is_some();
         if let Some(action) = render_modpacks_section(
             ui,
+            &mut self.modpacks_sub_tab,
+            &mut self.public_browser,
+            &self.public_pack_icons,
+            &self.cf_browse.game_versions,
             &self.instances,
             &self.modpack_origins,
+            &self.available_pack_updates,
             self.settings.active_instance_id.as_deref(),
             hytale_running,
             &mut self.share_code_input,
@@ -861,6 +921,25 @@ impl HyxiumApp {
             is_busy,
         ) {
             match action {
+                ModpacksUiAction::SearchPublicPacks { offset } => {
+                    self.worker.send(WorkerCommand::ListPublicPacks {
+                        query: self.public_browser.search_query.clone(),
+                        game_version: self.public_browser.game_version_filter.clone(),
+                        sort_by_downloads: self.public_browser.sort_by_downloads,
+                        offset,
+                    });
+                }
+                ModpacksUiAction::InstallPublicPack { code } => {
+                    self.worker
+                        .send(WorkerCommand::FetchShareCodePreview { code });
+                }
+                ModpacksUiAction::RequestReportPack { code, name } => {
+                    self.modal = Some(ModalDialog::ReportPack {
+                        code,
+                        name,
+                        reason: String::new(),
+                    });
+                }
                 ModpacksUiAction::FetchShareCode(code) => {
                     self.worker
                         .send(WorkerCommand::FetchShareCodePreview { code });
@@ -884,6 +963,13 @@ impl HyxiumApp {
                     self.import_preview = None;
                     self.import_share_code = None;
                     self.import_instance_name.clear();
+                }
+                ModpacksUiAction::CheckSharedPackUpdates => {
+                    self.worker.send(WorkerCommand::CheckSharedPackUpdates);
+                }
+                ModpacksUiAction::PreviewSharedPackUpdate { instance_id, code } => {
+                    self.worker
+                        .send(WorkerCommand::PreviewSharedPackUpdate { instance_id, code });
                 }
                 ModpacksUiAction::PickUpdateZip {
                     instance_id,
@@ -934,7 +1020,7 @@ impl HyxiumApp {
                         });
                     }
                 }
-                ExportWizardAction::UploadShareCode { keep } => {
+                ExportWizardAction::UploadShareCode { keep, is_public } => {
                     if let Some(review) = wizard.review.clone() {
                         self.worker.send(WorkerCommand::UploadShareCode {
                             instance_id: wizard.instance_id.clone(),
@@ -942,7 +1028,24 @@ impl HyxiumApp {
                             icon_src: wizard.icon_path.clone(),
                             resolutions: wizard.resolutions.clone(),
                             keep,
-                            is_public: false,
+                            is_public,
+                        });
+                    }
+                }
+                ExportWizardAction::UpdatePublished {
+                    code,
+                    keep,
+                    is_public,
+                } => {
+                    if let Some(review) = wizard.review.clone() {
+                        self.worker.send(WorkerCommand::UpdatePublishedPack {
+                            instance_id: wizard.instance_id.clone(),
+                            code,
+                            review: Box::new(review),
+                            icon_src: wizard.icon_path.clone(),
+                            resolutions: wizard.resolutions.clone(),
+                            keep,
+                            is_public,
                         });
                     }
                 }
@@ -1160,6 +1263,17 @@ impl HyxiumApp {
                 self.section = section;
                 if section == NavSection::Instances {
                     self.selected_instance_id = None;
+                } else if section == NavSection::Modpacks
+                    && self.modpacks_sub_tab == ModpacksSubTab::PublicBrowser
+                    && !self.public_browser.has_loaded
+                    && !self.is_busy()
+                {
+                    self.worker.send(WorkerCommand::ListPublicPacks {
+                        query: self.public_browser.search_query.clone(),
+                        game_version: self.public_browser.game_version_filter.clone(),
+                        sort_by_downloads: self.public_browser.sort_by_downloads,
+                        offset: 0,
+                    });
                 }
             }
             ui.add_space(4.0);
@@ -2900,32 +3014,186 @@ impl HyxiumApp {
 
                         ui.add_space(8.0);
 
-                        // 3. Publish Publicly (Phase 6)
+                        // 3. Publish Publicly / Update Published Pack
+                        let existing_pub = self.published_packs.get(instance_id.as_str()).cloned();
                         Frame::new()
                             .fill(BG_CARD)
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .stroke(Stroke::new(1.0, ACCENT_CRYSTAL))
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
+                            .inner_margin(Margin::same(12))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
-                                    RichText::new("3. Publish to Modpacks Browser (Phase 6)")
+                                    RichText::new("3. Publish to Public Modpacks Browser")
                                         .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                if let Some(ref pub_rec) = existing_pub {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Currently linked to code {} (v{}, {}). Only you can update or delete it using your OS keyring owner key.",
+                                            pub_rec.code,
+                                            pub_rec.version,
+                                            if pub_rec.is_public { "Public" } else { "Unlisted" }
+                                        ))
+                                        .size(12.0)
+                                        .color(ACCENT_PLAY),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        let upd_btn = Button::new(
+                                            RichText::new("Publish New Version...")
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT_CRYSTAL);
+                                        if ui.add(upd_btn).clicked() {
+                                            let mut wiz = ExportWizardState::new(
+                                                ExportMode::UpdatePublished {
+                                                    code: pub_rec.code.clone(),
+                                                    is_public: true,
+                                                },
+                                                instance_id.clone(),
+                                                instance_name.clone(),
+                                                game_version.clone(),
+                                            );
+                                            wiz.pack_id = pub_rec.pack_id.clone();
+                                            wiz.version = bump_patch_version(&pub_rec.version);
+                                            self.export_wizard = Some(wiz);
+                                            self.worker.send(WorkerCommand::ScanExportCandidates {
+                                                instance_id: instance_id.clone(),
+                                            });
+                                            keep_open = false;
+                                        }
+
+                                        if ui
+                                            .button(
+                                                RichText::new("Delete from Server")
+                                                    .color(ACCENT_DANGER),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.modal = Some(ModalDialog::ConfirmDeletePublished {
+                                                instance_id: instance_id.clone(),
+                                                code: pub_rec.code.clone(),
+                                                name: instance_name.clone(),
+                                            });
+                                            keep_open = false;
+                                        }
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "List this modpack publicly in Hyxium Launcher's Public Modpacks browser. Anyone can preview and install it; you can publish version updates later.",
+                                        )
+                                        .size(12.0)
                                         .color(TEXT_MUTED),
-                                );
-                                ui.label(
-                                    RichText::new(
-                                        "List the modpack publicly in Hyxium Launcher's Modpacks browser with versioned updates.",
+                                    );
+                                    ui.add_space(6.0);
+                                    let pub_btn = Button::new(
+                                        RichText::new("Publish Publicly...")
+                                            .strong()
+                                            .color(Color32::WHITE),
                                     )
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                                );
+                                    .fill(ACCENT_CRYSTAL);
+                                    if ui.add(pub_btn).clicked() {
+                                        self.export_wizard = Some(ExportWizardState::new(
+                                            ExportMode::PublishPublic,
+                                            instance_id.clone(),
+                                            instance_name.clone(),
+                                            game_version.clone(),
+                                        ));
+                                        self.worker.send(WorkerCommand::ScanExportCandidates {
+                                            instance_id: instance_id.clone(),
+                                        });
+                                        keep_open = false;
+                                    }
+                                }
                             });
 
                         ui.add_space(12.0);
                         if ui.button("Close").clicked() {
                             keep_open = false;
                         }
+                    });
+            }
+            ModalDialog::ReportPack { code, name, reason } => {
+                egui::Window::new(format!("Report Modpack — {name}"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(400.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Report pack '{name}' (code {code}) to the server operator. Reports are anonymous — no IP address or email is collected."
+                            ))
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        ui.label("Reason (1–500 characters):");
+                        ui.add(
+                            egui::TextEdit::multiline(reason)
+                                .hint_text("Describe why this pack should be reviewed (e.g. spam, leaked secrets, malicious configs)...")
+                                .desired_rows(4)
+                                .desired_width(380.0),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let can_send =
+                                !reason.trim().is_empty() && reason.trim().len() <= 500;
+                            let send_btn = Button::new(
+                                RichText::new("Submit Report")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_WARNING);
+                            if ui.add_enabled(can_send, send_btn).clicked() {
+                                self.worker.send(WorkerCommand::ReportSharedPack {
+                                    code: code.clone(),
+                                    reason: reason.trim().to_owned(),
+                                });
+                                keep_open = false;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            ModalDialog::ConfirmDeletePublished {
+                instance_id,
+                code,
+                name,
+            } => {
+                egui::Window::new("Delete Published Modpack")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(390.0);
+                        ui.label(format!(
+                            "Remove '{name}' (code {code}) from the share server? Your local instance will NOT be affected."
+                        ));
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let del_btn = Button::new(
+                                RichText::new("Delete from Server")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_DANGER);
+                            if ui.add(del_btn).clicked() {
+                                self.worker.send(WorkerCommand::DeletePublishedPack {
+                                    instance_id: instance_id.clone(),
+                                    code: code.clone(),
+                                });
+                                keep_open = false;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep_open = false;
+                            }
+                        });
                     });
             }
             ModalDialog::ShareCodeCreated { pack } => {
@@ -3003,6 +3271,20 @@ impl HyxiumApp {
             self.modal = Some(modal);
         }
     }
+}
+
+fn bump_patch_version(current: &str) -> String {
+    let parts: Vec<&str> = current.trim().split('.').collect();
+    if parts.len() == 3
+        && let (Ok(maj), Ok(min), Ok(patch)) = (
+            parts[0].parse::<u64>(),
+            parts[1].parse::<u64>(),
+            parts[2].parse::<u64>(),
+        )
+    {
+        return format!("{maj}.{min}.{}", patch + 1);
+    }
+    format!("{}.1", current.trim())
 }
 
 fn non_empty_string(raw: &str) -> Option<String> {

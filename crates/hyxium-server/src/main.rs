@@ -4,6 +4,7 @@
 //! - `hyxium-server` / `hyxium-server serve` — starts the HTTP share server (requires secrets via env vars).
 //! - `hyxium-server admin remove <CODE> [--db <path>]` — removes a shared pack directly from SQLite.
 //! - `hyxium-server admin list-reports [--db <path>]` — lists stored moderation reports.
+//! - `hyxium-server admin dismiss-report <ID> [--db <path>]` — clears a report without removing the pack.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -57,6 +58,7 @@ async fn run_server() -> ExitCode {
     };
 
     let bind_addr = config.bind_addr;
+    let db_display = hyxium_core::redact_home_path(&config.db_path);
     let state = Arc::new(AppState::new(config, db));
 
     // Background hourly cleanup of expired share codes.
@@ -82,7 +84,10 @@ async fn run_server() -> ExitCode {
         }
     };
 
-    info!("hyxium-server listening on http://{bind_addr} (IP logging disabled)");
+    info!(
+        db = %db_display,
+        "hyxium-server listening on http://{bind_addr} (IP logging disabled)"
+    );
 
     if let Err(err) = axum::serve(
         listener,
@@ -103,9 +108,24 @@ fn run_admin_cli(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let db_path = extract_db_flag(args)
+    let db_flag = match extract_db_flag(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let db_path = db_flag
         .or_else(|| std::env::var("HYXIUM_DB_PATH").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("./data/hyxium-server.db"));
+
+    if !db_path.is_file() {
+        eprintln!(
+            "Database file not found: {}\nMake sure --db <path> (or HYXIUM_DB_PATH) matches the running server's database file.",
+            hyxium_core::redact_home_path(&db_path)
+        );
+        return ExitCode::FAILURE;
+    }
 
     let db = match ShareDb::open(&db_path) {
         Ok(db) => db,
@@ -146,7 +166,10 @@ fn run_admin_cli(args: &[String]) -> ExitCode {
         "list-reports" => match db.list_reports() {
             Ok(reports) => {
                 if reports.is_empty() {
-                    println!("No pending reports.");
+                    println!(
+                        "No pending reports in {}.",
+                        hyxium_core::redact_home_path(&db_path)
+                    );
                 } else {
                     for r in reports {
                         println!(
@@ -162,6 +185,31 @@ fn run_admin_cli(args: &[String]) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        "dismiss-report" => {
+            let Some(raw_id) = args.get(1) else {
+                eprintln!("Usage: hyxium-server admin dismiss-report <ID> [--db <path>]");
+                return ExitCode::FAILURE;
+            };
+            let cleaned = raw_id.trim().trim_start_matches('#');
+            let Ok(report_id) = cleaned.parse::<i64>() else {
+                eprintln!("Invalid report ID '{raw_id}'. Expected a numeric ID from list-reports.");
+                return ExitCode::FAILURE;
+            };
+            match db.dismiss_report(report_id) {
+                Ok(true) => {
+                    println!("Dismissed report #{report_id} (pack was kept intact).");
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    eprintln!("Report #{report_id} was not found.");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("Failed to dismiss report: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
             print_usage();
             ExitCode::FAILURE
@@ -169,18 +217,32 @@ fn run_admin_cli(args: &[String]) -> ExitCode {
     }
 }
 
-fn extract_db_flag(args: &[String]) -> Option<PathBuf> {
+fn extract_db_flag(args: &[String]) -> Result<Option<PathBuf>, String> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--db" {
-            return iter.next().map(PathBuf::from);
+            let Some(val) = iter.next() else {
+                return Err("Missing path after --db. Usage: --db <path>".to_owned());
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Err("Missing path after --db. Usage: --db <path>".to_owned());
+            }
+            return Ok(Some(PathBuf::from(trimmed)));
+        }
+        if let Some(val) = arg.strip_prefix("--db=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err("Empty path in --db=<path>.".to_owned());
+            }
+            return Ok(Some(PathBuf::from(trimmed)));
         }
     }
-    None
+    Ok(None)
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  hyxium-server [serve]\n  hyxium-server admin remove <CODE> [--db <path>]\n  hyxium-server admin list-reports [--db <path>]"
+        "Usage:\n  hyxium-server [serve]\n  hyxium-server admin remove <CODE> [--db <path>]\n  hyxium-server admin list-reports [--db <path>]\n  hyxium-server admin dismiss-report <ID> [--db <path>]"
     );
 }

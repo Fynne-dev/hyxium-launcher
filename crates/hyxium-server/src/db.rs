@@ -85,7 +85,8 @@ impl ShareDb {
             Connection::open(path).map_err(|err| format!("Failed opening SQLite DB: {err}"))?;
 
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS packs (
                  code TEXT PRIMARY KEY,
@@ -395,6 +396,17 @@ impl ShareDb {
             .execute("DELETE FROM packs WHERE code = ?1", params![code])
             .map_err(|err| format!("DB delete error: {err}"))?;
         let _ = conn.execute("DELETE FROM reports WHERE code = ?1", params![code]);
+        Ok(removed > 0)
+    }
+
+    pub fn dismiss_report(&self, report_id: i64) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "DB mutex poisoned".to_owned())?;
+        let removed = conn
+            .execute("DELETE FROM reports WHERE id = ?1", params![report_id])
+            .map_err(|err| format!("DB delete report error: {err}"))?;
         Ok(removed > 0)
     }
 

@@ -109,6 +109,12 @@ List abuse reports:
 hyxium-server admin list-reports --db /var/lib/hyxium-server/hyxium-server.db
 ```
 
+Dismiss a false-alarm report without removing the pack:
+
+```bash
+hyxium-server admin dismiss-report 1 --db /var/lib/hyxium-server/hyxium-server.db
+```
+
 Or remove over HTTP using your `HYXIUM_ADMIN_TOKEN`:
 
 ```bash

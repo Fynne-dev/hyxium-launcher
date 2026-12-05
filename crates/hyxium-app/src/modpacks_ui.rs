@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Vec2,
+    Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
+    TextureHandle, Vec2,
 };
 use hyxium_core::{
     ExportPlanRequest, ExportReview, ExportScanCandidates, FindingResolution, InstanceMeta,
-    ModpackOrigin, ModpackPreview, ModpackUpdateDiff, PlannedEntryKind, redact_home_path,
+    ModpackOrigin, ModpackPreview, ModpackUpdateDiff, PlannedEntryKind, SharedPackInfo,
+    redact_home_path,
 };
 
 use crate::theme::{
@@ -15,10 +17,18 @@ use crate::theme::{
 };
 
 /// Destination mode for the Modpack Export wizard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportMode {
     LocalZip,
     ShareCode,
+    PublishPublic,
+    UpdatePublished { code: String, is_public: bool },
+}
+
+impl ExportMode {
+    pub fn is_server_upload(&self) -> bool {
+        !matches!(self, Self::LocalZip)
+    }
 }
 
 /// Step of the modpack export wizard.
@@ -66,9 +76,13 @@ impl ExportWizardState {
         instance_name: String,
         game_version: Option<String>,
     ) -> Self {
+        let keep_forever = matches!(
+            mode,
+            ExportMode::PublishPublic | ExportMode::UpdatePublished { .. }
+        );
         Self {
             mode,
-            keep_forever: false,
+            keep_forever,
             instance_id,
             name: instance_name.clone(),
             instance_name,
@@ -119,8 +133,7 @@ impl ExportWizardState {
         self.selected_configs.clear();
         for c in &cand.configs {
             // Share server never accepts files under Saves/.
-            if self.mode == ExportMode::ShareCode
-                && c.rel_path.to_ascii_lowercase().starts_with("saves/")
+            if self.mode.is_server_upload() && c.rel_path.to_ascii_lowercase().starts_with("saves/")
             {
                 continue;
             }
@@ -225,12 +238,22 @@ impl ExportWizardState {
 #[derive(Debug)]
 pub enum ExportWizardAction {
     PrepareReview(Box<ExportPlanRequest>),
-    ExecuteExport { output_zip: PathBuf },
-    UploadShareCode { keep: bool },
+    ExecuteExport {
+        output_zip: PathBuf,
+    },
+    UploadShareCode {
+        keep: bool,
+        is_public: bool,
+    },
+    UpdatePublished {
+        code: String,
+        keep: bool,
+        is_public: bool,
+    },
     Close,
 }
 
-/// Renders the multi-step Export `.zip` Modpack / Create Share Code wizard window.
+/// Renders the multi-step Export `.zip` Modpack / Create Share Code / Publish wizard window.
 pub fn render_export_wizard_window(
     ctx: &egui::Context,
     state: &mut ExportWizardState,
@@ -238,9 +261,15 @@ pub fn render_export_wizard_window(
 ) -> Option<ExportWizardAction> {
     let mut action = None;
 
-    let window_title = match state.mode {
+    let window_title = match &state.mode {
         ExportMode::LocalZip => format!("Export .zip Modpack — {}", state.instance_name),
         ExportMode::ShareCode => format!("Create Share Code — {}", state.instance_name),
+        ExportMode::PublishPublic => {
+            format!("Publish to Public Modpacks — {}", state.instance_name)
+        }
+        ExportMode::UpdatePublished { code, .. } => {
+            format!("Publish Update ({code}) — {}", state.instance_name)
+        }
     };
 
     egui::Window::new(window_title)
@@ -375,12 +404,22 @@ pub fn render_export_wizard_window(
                                             .desired_rows(2)
                                             .desired_width(ui.available_width()),
                                     );
-                                    if state.mode == ExportMode::ShareCode {
+                                    if state.mode.is_server_upload() {
                                         ui.add_space(6.0);
-                                        ui.checkbox(
-                                            &mut state.keep_forever,
-                                            "Keep share code permanently (unchecked = expires after 7 days)",
-                                        );
+                                        if matches!(state.mode, ExportMode::ShareCode) {
+                                            ui.checkbox(
+                                                &mut state.keep_forever,
+                                                "Keep share code permanently (unchecked = expires after 7 days)",
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Publicly published modpacks remain listed until updated or deleted by you.",
+                                                )
+                                                .size(11.5)
+                                                .color(ACCENT_PLAY),
+                                            );
+                                        }
                                         ui.label(
                                             RichText::new(
                                                 "Share server accepts only modpack.json, optional icon, and allowlisted text configs (no .jar binaries or worlds).",
@@ -864,7 +903,7 @@ pub fn render_export_wizard_window(
                             state.step = ExportStep::Configure;
                         }
                         let can_export = !is_busy && unresolved == 0;
-                        match state.mode {
+                        match &state.mode {
                             ExportMode::LocalZip => {
                                 let export_btn = Button::new(
                                     RichText::new("Export .zip Modpack...")
@@ -899,6 +938,36 @@ pub fn render_export_wizard_window(
                                 if ui.add_enabled(can_export, upload_btn).clicked() {
                                     action = Some(ExportWizardAction::UploadShareCode {
                                         keep: state.keep_forever,
+                                        is_public: false,
+                                    });
+                                }
+                            }
+                            ExportMode::PublishPublic => {
+                                let pub_btn = Button::new(
+                                    RichText::new("Publish to Public Modpacks")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_PLAY);
+                                if ui.add_enabled(can_export, pub_btn).clicked() {
+                                    action = Some(ExportWizardAction::UploadShareCode {
+                                        keep: true,
+                                        is_public: true,
+                                    });
+                                }
+                            }
+                            ExportMode::UpdatePublished { code, is_public } => {
+                                let upd_btn = Button::new(
+                                    RichText::new(format!("Publish Update ({code})"))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_PLAY);
+                                if ui.add_enabled(can_export, upd_btn).clicked() {
+                                    action = Some(ExportWizardAction::UpdatePublished {
+                                        code: code.clone(),
+                                        keep: true,
+                                        is_public: *is_public,
                                     });
                                 }
                             }
@@ -923,9 +992,37 @@ pub fn render_export_wizard_window(
     action
 }
 
+/// Sub-tab inside the Modpacks navigation section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModpacksSubTab {
+    PublicBrowser,
+    ImportAndUpdates,
+}
+
+/// UI state for the Public Modpacks browser.
+#[derive(Default)]
+pub struct PublicBrowserState {
+    pub search_query: String,
+    pub game_version_filter: Option<String>,
+    pub sort_by_downloads: bool,
+    pub offset: u32,
+    pub packs: Vec<SharedPackInfo>,
+    pub has_loaded: bool,
+}
+
 /// Actions emitted by the Modpacks navigation section.
 #[derive(Debug)]
 pub enum ModpacksUiAction {
+    SearchPublicPacks {
+        offset: u32,
+    },
+    InstallPublicPack {
+        code: String,
+    },
+    RequestReportPack {
+        code: String,
+        name: String,
+    },
     FetchShareCode(String),
     PickZipToImport(PathBuf),
     ConfirmImport {
@@ -934,6 +1031,11 @@ pub enum ModpacksUiAction {
         share_code: Option<String>,
     },
     CancelImportPreview,
+    CheckSharedPackUpdates,
+    PreviewSharedPackUpdate {
+        instance_id: String,
+        code: String,
+    },
     PickUpdateZip {
         instance_id: String,
         zip_path: PathBuf,
@@ -945,12 +1047,17 @@ pub enum ModpacksUiAction {
     CancelUpdatePreview,
 }
 
-/// Renders the main Modpacks section (Share Code import, `.zip` import preview, safe update diff).
+/// Renders the main Modpacks section (Public Browser, Share Code import, `.zip` import, safe updates).
 #[allow(clippy::too_many_arguments)]
 pub fn render_modpacks_section(
     ui: &mut egui::Ui,
+    sub_tab: &mut ModpacksSubTab,
+    public_browser: &mut PublicBrowserState,
+    public_icons: &HashMap<String, TextureHandle>,
+    known_game_versions: &[String],
     instances: &[InstanceMeta],
     origins: &HashMap<String, ModpackOrigin>,
+    available_pack_updates: &HashMap<String, SharedPackInfo>,
     active_instance_id: Option<&str>,
     hytale_running: bool,
     share_code_input: &mut String,
@@ -972,7 +1079,7 @@ pub fn render_modpacks_section(
             );
             ui.label(
                 RichText::new(
-                    "Import .zip modpacks into new instances, apply safe updates (preserving Saves & user mods), and share packs.",
+                    "Browse public modpacks, import by Share Code or .zip, and apply safe updates (preserving Saves & user mods).",
                 )
                 .size(12.5)
                 .color(TEXT_MUTED),
@@ -992,12 +1099,60 @@ pub fn render_modpacks_section(
                     .add_filter("Modpack (.zip)", &["zip"])
                     .pick_file()
             {
+                *sub_tab = ModpacksSubTab::ImportAndUpdates;
                 action = Some(ModpacksUiAction::PickZipToImport(path));
             }
         });
     });
 
-    ui.add_space(12.0);
+    ui.add_space(10.0);
+
+    // Sub-tabs: Public Browser | Import & Updates
+    ui.horizontal(|ui| {
+        let update_badge = if available_pack_updates.is_empty() {
+            "Import & Updates".to_owned()
+        } else {
+            format!("Import & Updates ({} update)", available_pack_updates.len())
+        };
+        for (tab, label) in [
+            (ModpacksSubTab::PublicBrowser, "Public Modpacks".to_owned()),
+            (ModpacksSubTab::ImportAndUpdates, update_badge),
+        ] {
+            let selected = *sub_tab == tab;
+            let btn = Button::new(RichText::new(label).color(if selected {
+                Color32::WHITE
+            } else {
+                TEXT_MUTED
+            }))
+            .fill(if selected {
+                Color32::from_rgba_unmultiplied(138, 108, 255, 50)
+            } else {
+                BG_CARD
+            });
+            if ui.add(btn).clicked() {
+                *sub_tab = tab;
+                if tab == ModpacksSubTab::PublicBrowser && !public_browser.has_loaded && !is_busy {
+                    action = Some(ModpacksUiAction::SearchPublicPacks { offset: 0 });
+                }
+            }
+        }
+    });
+
+    ui.separator();
+    ui.add_space(10.0);
+
+    if *sub_tab == ModpacksSubTab::PublicBrowser {
+        if let Some(browser_action) = render_public_browser(
+            ui,
+            public_browser,
+            public_icons,
+            known_game_versions,
+            is_busy,
+        ) {
+            action = Some(browser_action);
+        }
+        return action;
+    }
 
     ScrollArea::vertical()
         .id_salt("modpacks_main_scroll")
@@ -1360,7 +1515,7 @@ pub fn render_modpacks_section(
                 ui.add_space(14.0);
             }
 
-            // 3. Installed Modpack Instances (Safe Update launcher)
+            // 3. Installed Modpack Instances (Check for Updates & Safe Update launcher)
             Frame::new()
                 .fill(BG_CARD)
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -1368,16 +1523,26 @@ pub fn render_modpacks_section(
                 .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Installed Modpacks (Safe Update from .zip)")
-                            .size(16.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Installed Modpacks")
+                                .size(16.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!is_busy, Button::new("Check for Updates"))
+                                .clicked()
+                            {
+                                action = Some(ModpacksUiAction::CheckSharedPackUpdates);
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Drag and drop a modpack .zip anywhere on this tab to import, or pick a newer .zip below to safely update an imported instance.",
+                            "Drag and drop a modpack .zip anywhere on this tab to import, check for share-server updates, or pick a newer .zip below to safely update.",
                         )
                         .size(12.0)
                         .color(TEXT_MUTED),
@@ -1392,22 +1557,50 @@ pub fn render_modpacks_section(
                     if tracked.is_empty() {
                         ui.label(
                             RichText::new(
-                                "No instances were imported from a modpack yet. Use 'Import Modpack .zip...' above, or click 'Share' on any instance card to export one.",
+                                "No instances were imported from a modpack yet. Browse Public Modpacks, paste a Share Code, or import a .zip above.",
                             )
                             .color(TEXT_MUTED),
                         );
                     } else {
                         for (inst, origin) in tracked {
+                            let remote_update = available_pack_updates.get(&inst.id);
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&inst.name)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(&inst.name)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        );
+                                        if let Some(upd) = remote_update {
+                                            Frame::new()
+                                                .fill(Color32::from_rgba_unmultiplied(
+                                                    46, 168, 114, 48,
+                                                ))
+                                                .stroke(Stroke::new(1.0, ACCENT_PLAY))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::symmetric(6, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Update available: v{} → v{}",
+                                                            origin.installed_version, upd.version
+                                                        ))
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(ACCENT_PLAY),
+                                                    );
+                                                });
+                                        }
+                                    });
+                                    let code_suffix = origin
+                                        .share_code
+                                        .as_deref()
+                                        .map(|c| format!("  •  Code: {c}"))
+                                        .unwrap_or_default();
                                     ui.label(
                                         RichText::new(format!(
-                                            "Pack: {} v{}  •  {} tracked mod(s)",
+                                            "Pack: {} v{}  •  {} tracked mod(s){code_suffix}",
                                             origin.pack_name,
                                             origin.installed_version,
                                             origin.managed_mod_files.len()
@@ -1429,36 +1622,274 @@ pub fn render_modpacks_section(
                                             zip_path: path,
                                         });
                                     }
+
+                                    if let Some(upd) = remote_update {
+                                        let upd_btn = Button::new(
+                                            RichText::new("Preview & Update")
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT_PLAY);
+                                        if ui.add_enabled(!is_busy, upd_btn).clicked() {
+                                            action =
+                                                Some(ModpacksUiAction::PreviewSharedPackUpdate {
+                                                    instance_id: inst.id.clone(),
+                                                    code: upd.code.clone(),
+                                                });
+                                        }
+                                    }
                                 });
                             });
                             ui.separator();
                         }
                     }
                 });
+        });
 
-            ui.add_space(12.0);
+    action
+}
 
-            // 4. Upcoming Share Codes & Public Browser info card (Phases 5–6)
-            Frame::new()
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Share Codes & Public Modpacks Browser")
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "8-character Share Codes (Phase 5) and the Public Modpacks Browser (Phase 6) will appear here. Local .zip export, import, and safe updates work completely offline.",
-                        )
-                        .size(12.0)
-                        .color(TEXT_MUTED),
-                    );
-                });
+fn render_public_browser(
+    ui: &mut egui::Ui,
+    state: &mut PublicBrowserState,
+    public_icons: &HashMap<String, TextureHandle>,
+    known_game_versions: &[String],
+    is_busy: bool,
+) -> Option<ModpacksUiAction> {
+    let mut action = None;
+
+    // Search, game-version filter, and sort bar
+    ui.horizontal_wrapped(|ui| {
+        let enter_pressed = ui
+            .add(
+                egui::TextEdit::singleline(&mut state.search_query)
+                    .hint_text("Search public modpacks...")
+                    .desired_width(240.0),
+            )
+            .lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+        let prev_ver = state.game_version_filter.clone();
+        let ver_label = state
+            .game_version_filter
+            .as_deref()
+            .unwrap_or("All Versions");
+        egui::ComboBox::from_id_salt("public_modpacks_ver_filter")
+            .selected_text(ver_label)
+            .width(145.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.game_version_filter, None, "All Versions");
+                for v in known_game_versions {
+                    ui.selectable_value(&mut state.game_version_filter, Some(v.clone()), v);
+                }
+            });
+
+        let prev_sort = state.sort_by_downloads;
+        egui::ComboBox::from_id_salt("public_modpacks_sort")
+            .selected_text(if state.sort_by_downloads {
+                "Most Downloaded"
+            } else {
+                "Recently Updated"
+            })
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.sort_by_downloads, false, "Recently Updated");
+                ui.selectable_value(&mut state.sort_by_downloads, true, "Most Downloaded");
+            });
+
+        let search_btn = Button::new(RichText::new("Search").strong().color(Color32::WHITE))
+            .fill(ACCENT_CRYSTAL);
+        if (ui.add_enabled(!is_busy, search_btn).clicked()
+            || enter_pressed
+            || prev_ver != state.game_version_filter
+            || prev_sort != state.sort_by_downloads)
+            && !is_busy
+        {
+            action = Some(ModpacksUiAction::SearchPublicPacks { offset: 0 });
+        }
+        if ui.add_enabled(!is_busy, Button::new("Refresh")).clicked() {
+            action = Some(ModpacksUiAction::SearchPublicPacks {
+                offset: state.offset,
+            });
+        }
+    });
+
+    ui.add_space(10.0);
+
+    if !state.has_loaded {
+        Frame::new()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Click Refresh to browse public modpacks from your configured share server (Settings → Share Server URL).",
+                    )
+                    .color(TEXT_MUTED),
+                );
+            });
+        return action;
+    }
+
+    if state.packs.is_empty() {
+        Frame::new()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "No public modpacks found. Publish one from any instance's Share button!",
+                    )
+                    .color(TEXT_MUTED),
+                );
+            });
+        return action;
+    }
+
+    ScrollArea::vertical()
+        .id_salt("public_modpacks_scroll")
+        .show(ui, |ui| {
+            for pack in &state.packs {
+                Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if let Some(tex) = public_icons.get(&pack.code) {
+                                ui.image((tex.id(), Vec2::splat(48.0)));
+                            } else {
+                                Frame::new()
+                                    .fill(BG_CARD_ACTIVE)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .show(ui, |ui| {
+                                        ui.allocate_exact_size(
+                                            Vec2::splat(48.0),
+                                            egui::Sense::hover(),
+                                        );
+                                    });
+                            }
+
+                            ui.add_space(8.0);
+
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&pack.name)
+                                            .size(16.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("v{}", pack.version))
+                                            .size(12.0)
+                                            .color(ACCENT_CRYSTAL),
+                                    );
+                                    if let Some(ref gv) = pack.game_version {
+                                        Frame::new()
+                                            .fill(Color32::from_rgba_unmultiplied(
+                                                138, 108, 255, 34,
+                                            ))
+                                            .stroke(Stroke::new(1.0, ACCENT_CRYSTAL))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(Margin::symmetric(6, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(gv)
+                                                        .size(10.5)
+                                                        .color(Color32::WHITE),
+                                                );
+                                            });
+                                    }
+                                });
+
+                                let author = if pack.author.trim().is_empty() {
+                                    "Anonymous"
+                                } else {
+                                    pack.author.as_str()
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "by {author}  •  {} mods  •  {} downloads  •  Code: {}",
+                                        pack.mod_count, pack.downloads, pack.code
+                                    ))
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+
+                                if !pack.description.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(&pack.description)
+                                            .size(12.5)
+                                            .color(Color32::from_gray(208)),
+                                    );
+                                }
+                                if !pack.changelog.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("Latest: {}", pack.changelog))
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            });
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let install_btn = Button::new(
+                                    RichText::new("Install").strong().color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_PLAY)
+                                .min_size(Vec2::new(84.0, 30.0));
+                                if ui.add_enabled(!is_busy, install_btn).clicked() {
+                                    action = Some(ModpacksUiAction::InstallPublicPack {
+                                        code: pack.code.clone(),
+                                    });
+                                }
+
+                                if ui
+                                    .add_enabled(
+                                        !is_busy,
+                                        Button::new(RichText::new("Report").color(ACCENT_WARNING)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(ModpacksUiAction::RequestReportPack {
+                                        code: pack.code.clone(),
+                                        name: pack.name.clone(),
+                                    });
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(8.0);
+            }
+
+            // Pagination controls
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let can_prev = state.offset >= 20 && !is_busy;
+                if ui
+                    .add_enabled(can_prev, Button::new("← Previous"))
+                    .clicked()
+                {
+                    action = Some(ModpacksUiAction::SearchPublicPacks {
+                        offset: state.offset.saturating_sub(20),
+                    });
+                }
+                let can_next = state.packs.len() >= 20 && !is_busy;
+                if ui.add_enabled(can_next, Button::new("Next →")).clicked() {
+                    action = Some(ModpacksUiAction::SearchPublicPacks {
+                        offset: state.offset + 20,
+                    });
+                }
+            });
         });
 
     action

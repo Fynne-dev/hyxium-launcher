@@ -50,7 +50,8 @@ pub use modpacks::update::{
     ModpackUpdateDiff, ModpackUpdateReport, apply_modpack_update, preview_modpack_update,
 };
 pub use modpacks::{
-    MODPACK_FORMAT_VERSION, ModpackBundledMod, ModpackCurseForgeMod, ModpackManifest, ModpackOrigin,
+    MODPACK_FORMAT_VERSION, ModpackBundledMod, ModpackCurseForgeMod, ModpackManifest,
+    ModpackOrigin, PublishedPackRecord,
 };
 pub use mods::{
     InstalledMod, InstanceModsReport, ModKind, ModManifest, ModWarning, WarningSeverity,

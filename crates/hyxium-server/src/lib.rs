@@ -864,4 +864,119 @@ mod tests {
             assert!(err.to_string().contains("429"));
         }
     }
+
+    #[tokio::test]
+    async fn public_browser_publish_update_diff_and_report_flow() {
+        let Ok(tmp) = TempDir::new() else {
+            panic!("tempdir");
+        };
+        let db_path = tmp.path().join("public_e2e.db");
+        let Ok(db) = ShareDb::open(&db_path) else {
+            panic!("db");
+        };
+        let cfg = ServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            db_path,
+            admin_token: SecretString::from(FAKE_ADMIN.to_owned()),
+            owner_key_pepper: SecretString::from(FAKE_PEPPER.to_owned()),
+            trust_proxy_headers: false,
+        };
+        let state = Arc::new(AppState::new_with_limits(cfg, db, 100, 30));
+        let app = build_router(Arc::clone(&state));
+
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            panic!("bind");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("addr");
+        };
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let Ok(share_client) = hyxium_core::ShareClient::new(&format!("http://{addr}")) else {
+            panic!("share client");
+        };
+
+        // 1. Creator publishes v1 publicly (with an unlisted pack alongside to prove public filter!)
+        let v1_zip = make_zip(&[
+            ("modpack.json", &valid_manifest_json("1.0.0")),
+            ("overrides/Config/mod.json", br#"{"mode": "v1"}"#),
+        ]);
+        let Ok(unlisted) = share_client.upload_pack(v1_zip.clone(), false, false).await else {
+            panic!("unlisted");
+        };
+        let Ok(published) = share_client.upload_pack(v1_zip, true, true).await else {
+            panic!("publish v1");
+        };
+        let code = published.pack.code.clone();
+        assert!(published.pack.is_public);
+        assert!(published.pack.expires_at.is_none());
+
+        // 2. Public browser lists ONLY the public pack (never the unlisted share code!)
+        let Ok(public_list) = share_client
+            .list_public_packs(Some("Test Shared"), Some("2026.10.30"), false, 20, 0)
+            .await
+        else {
+            panic!("list public");
+        };
+        assert_eq!(public_list.len(), 1);
+        assert_eq!(public_list[0].code, code);
+        assert_ne!(public_list[0].code, unlisted.pack.code);
+
+        // 3. Creator publishes v2 using owner key stored in keyring
+        let store = hyxium_core::MemorySecretStore::new();
+        assert!(hyxium_core::save_pack_owner_key(&store, &code, published.owner_key).is_ok());
+        let Some(owner_key) = hyxium_core::get_pack_owner_key(&store, &code)
+            .ok()
+            .flatten()
+        else {
+            panic!("owner key missing");
+        };
+
+        let v2_zip = make_zip(&[
+            ("modpack.json", &valid_manifest_json("2.0.0")),
+            ("overrides/Config/mod.json", br#"{"mode": "v2"}"#),
+        ]);
+        let Ok(updated) = share_client
+            .update_pack(&code, &owner_key, v2_zip, true, true)
+            .await
+        else {
+            panic!("update v2");
+        };
+        assert_eq!(updated.version, "2.0.0");
+
+        // 4. Player checks for updates via get_pack_info and sees v2.0.0 != v1.0.0
+        let Ok(remote_info) = share_client.get_pack_info(&code).await else {
+            panic!("remote info");
+        };
+        assert_eq!(remote_info.version, "2.0.0");
+
+        // 5. Player submits an anonymous report, operator dismisses false-alarm report (pack stays!)
+        assert!(
+            share_client
+                .report_pack(&code, "Suspicious config test")
+                .await
+                .is_ok()
+        );
+        let reports = state.db.list_reports().unwrap_or_default();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(state.db.dismiss_report(reports[0].id).ok(), Some(true));
+        assert!(state.db.list_reports().unwrap_or_default().is_empty());
+        assert!(share_client.get_pack_info(&code).await.is_ok());
+
+        // 6. Creator deletes published pack using owner key -> gone from public browser!
+        assert!(share_client.delete_pack(&code, &owner_key).await.is_ok());
+        let Ok(after_del) = share_client
+            .list_public_packs(None, None, false, 20, 0)
+            .await
+        else {
+            panic!("list after delete");
+        };
+        assert!(after_del.is_empty());
+    }
 }

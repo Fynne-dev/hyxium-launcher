@@ -29,6 +29,7 @@ use crate::logging::redact_home_path;
 pub const MODPACK_FORMAT_VERSION: u32 = 1;
 pub const MODPACK_MANIFEST_FILE: &str = "modpack.json";
 pub const MODPACK_ORIGIN_FILE: &str = "modpack_origin.json";
+pub const PUBLISHED_PACK_FILE: &str = "published_pack.json";
 pub const MODPACK_OVERRIDES_DIR: &str = "overrides";
 
 /// Maximum compressed `.zip` size accepted for local modpack imports (256 MiB).
@@ -76,6 +77,7 @@ pub const DENIED_FILENAMES: &[&str] = &[
     "cf_links.json",
     "instance.json",
     "modpack_origin.json",
+    "published_pack.json",
     ".installed.json",
     ".env",
     "id_rsa",
@@ -242,6 +244,67 @@ impl ModpackOrigin {
             context: format!("Committing {}", redact_home_path(&path)),
             source,
         })
+    }
+}
+
+/// Non-secret metadata stored in `<instance_dir>/published_pack.json` linking an instance
+/// to the share code / public pack the user created from it.
+///
+/// The secret owner key is NEVER stored here — it lives exclusively in the OS credential store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedPackRecord {
+    pub code: String,
+    pub pack_id: String,
+    pub version: String,
+    pub is_public: bool,
+}
+
+impl PublishedPackRecord {
+    pub fn load(instance_dir: &Path) -> Result<Option<Self>> {
+        let path = instance_dir.join(PUBLISHED_PACK_FILE);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path).map_err(|source| HyxiumError::Io {
+            context: format!("Reading {}", redact_home_path(&path)),
+            source,
+        })?;
+        let rec: Self = serde_json::from_str(&raw).map_err(|source| HyxiumError::Json {
+            context: format!("Parsing {}", redact_home_path(&path)),
+            source,
+        })?;
+        Ok(Some(rec))
+    }
+
+    pub fn save(&self, instance_dir: &Path) -> Result<()> {
+        let path = instance_dir.join(PUBLISHED_PACK_FILE);
+        let json = serde_json::to_string_pretty(self).map_err(|source| HyxiumError::Json {
+            context: "Serializing published_pack.json".to_owned(),
+            source,
+        })?;
+        let tmp = instance_dir.join("published_pack.json.tmp");
+        fs::write(&tmp, json).map_err(|source| HyxiumError::Io {
+            context: format!("Writing {}", redact_home_path(&tmp)),
+            source,
+        })?;
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        fs::rename(&tmp, &path).map_err(|source| HyxiumError::Io {
+            context: format!("Committing {}", redact_home_path(&path)),
+            source,
+        })
+    }
+
+    pub fn remove(instance_dir: &Path) -> Result<()> {
+        let path = instance_dir.join(PUBLISHED_PACK_FILE);
+        if path.is_file() {
+            fs::remove_file(&path).map_err(|source| HyxiumError::Io {
+                context: format!("Removing {}", redact_home_path(&path)),
+                source,
+            })?;
+        }
+        Ok(())
     }
 }
 
